@@ -57,6 +57,33 @@ def test_renamed_koza_tickers_are_covered():
 
 
 @needs_kap
+def test_improving_quarter_labels_tuprs():
+    from bist_harness.fundamentals import classify_quarter_improvement, fundamental_reaction_study
+    c = classify_quarter_improvement("TUPRS", "2024-01-01", config.AS_OF).set_index("period")["label"]
+    assert c[c == "IMPROVING"].index.tolist() == ["2025/Q2", "2025/Q3", "2026/Q2"]
+    assert c["2023/Q4"] == "UNDETERMINED"            # 2022/Q4 margin not available -> no YoY comparison
+    s = fundamental_reaction_study("TUPRS", "2024-01-01", config.AS_OF)
+    assert any(w.startswith("SMALL_GROUP: IMPROVING") for w in s["warnings"])
+
+
+@needs_kap
+def test_sector_specific_improvement_rules():
+    from bist_harness.fundamentals import classify_quarter_improvement
+    a = classify_quarter_improvement("AKBNK")
+    assert a.attrs["meta"]["rule"]["profit"] == "roe_ttm YOY up"
+    assert a.attrs["meta"]["rule"]["risk"] == "ecl_to_loans QOQ not_up (tolerance ±0.001)"
+    # 2026/Q2: ROE up, ECL/loans +0.0005 pp (inside the 0.1 pp tolerance) -> improving
+    assert a.set_index("period").at["2026/Q2", "label"] == "IMPROVING"
+    assert classify_quarter_improvement("TURSG").attrs["meta"]["rule"]["profit"] == "technical_margin_q YOY up"
+
+
+def test_tolerance_semantics():
+    from bist_harness.fundamentals import _TEST
+    assert not _TEST["down"](-0.01, 0.05) and _TEST["down"](-0.06, 0.05)     # cosmetic drop is not a drop
+    assert _TEST["not_up"](0.0005, 0.001) and not _TEST["not_up"](0.002, 0.001)
+
+
+@needs_kap
 def test_bank_uses_bank_metrics():
     from bist_harness.fundamentals import get_fundamental_metrics
     a = get_fundamental_metrics("AKBNK")

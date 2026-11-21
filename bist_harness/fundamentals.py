@@ -315,6 +315,110 @@ def calculate_fundamental_change(ticker: str, start=None, end=None, metrics=None
     return out.reset_index(drop=True)
 
 
+# "Improving quarter" (user-approved 2026-11-21): profitability up vs the same quarter last year AND
+# risk not worse vs the previous quarter. Each sector uses its own metrics.
+# (metric, comparison, direction, tolerance): a change with |delta| <= tolerance counts as "unchanged",
+# so 'down' needs delta < -tol and 'not_up' accepts delta <= +tol. Profit conditions have no tolerance.
+IMPROVEMENT_RULES = {
+    "INDUSTRIAL": {"profit": ("ebitda_margin_q", "yoy", "up", 0.0),
+                   "risk": ("net_debt_to_ebitda_ttm", "qoq", "down", 0.05)},
+    "BANK": {"profit": ("roe_ttm", "yoy", "up", 0.0),
+             "risk": ("ecl_to_loans", "qoq", "not_up", 0.001)},          # 0.1 percentage point
+    "INSURANCE": {"profit": ("technical_margin_q", "yoy", "up", 0.0),
+                  "risk": ("roe_ttm", "qoq", "not_down", 0.0)},
+}
+_TEST = {"up": lambda d, t: d > t, "down": lambda d, t: d < -t,
+         "not_up": lambda d, t: d <= t, "not_down": lambda d, t: d >= -t}
+
+
+def classify_quarter_improvement(ticker: str, start=None, end=None) -> pd.DataFrame:
+    """Label every disclosed quarter IMPROVING / NOT_IMPROVING / UNDETERMINED with the reason."""
+    full = get_fundamental_metrics(ticker)
+    if full.empty:
+        return full
+    stype = full["sector_type"].iloc[-1]
+    rule = IMPROVEMENT_RULES[stype]
+    metrics = sorted({rule["profit"][0], rule["risk"][0]})
+    rule_text = {k: f"{m} {h.upper()} {d}" + (f" (tolerance ±{t})" if t else "") for k, (m, h, d, t) in rule.items()}
+    ch = calculate_fundamental_change(ticker, metrics=metrics)
+    ttm = full.set_index("period")["ebitda_ttm"] if stype == "INDUSTRIAL" else None
+    periods = list(full["period"])
+    rows = []
+    for r in ch.itertuples(index=False):
+        rec = r._asdict()
+        out = {"ticker": rec["ticker"], "sector_type": stype, "period": rec["period"], "publish_ts": rec["publish_ts"],
+               "event_day": rec["event_day"], "base_day": rec["base_day"]}
+        verdicts, reasons = [], []
+        for part in ("profit", "risk"):
+            metric, horizon, direction, tol = rule[part]
+            delta = rec.get(f"{metric}_{horizon}_change")
+            out[f"{part}_metric"] = metric
+            out[f"{part}_value"] = rec.get(metric)
+            out[f"{part}_change_{horizon}"] = delta
+            if delta is None or pd.isna(delta):
+                verdicts.append(None)
+                reasons.append(f"{metric} {horizon.upper()} change unavailable")
+            else:
+                ok = _TEST[direction](delta, tol)
+                verdicts.append(ok)
+                out[f"{part}_condition_met"] = bool(ok)
+        if ttm is not None:
+            i = periods.index(rec["period"])
+            prev = periods[i - 1] if i > 0 else None
+            for p in (rec["period"], prev):
+                if p is not None and (pd.isna(ttm.get(p)) or ttm.get(p) <= 0):
+                    verdicts.append(None)
+                    reasons.append(f"TTM EBITDA of {p} is not positive: Net Debt/EBITDA not interpretable")
+        if None in verdicts:
+            out["label"] = "UNDETERMINED"
+        else:
+            out["label"] = "IMPROVING" if all(verdicts) else "NOT_IMPROVING"
+        out["reason"] = "; ".join(reasons)
+        rows.append(out)
+    df = pd.DataFrame(rows)
+    if start or end:
+        s, e = pd.Timestamp(start or "1900-01-01"), pd.Timestamp(end or config.AS_OF)
+        df = df[(df["publish_ts"] >= s) & (df["publish_ts"] < e + pd.Timedelta(days=1))]
+    df.attrs["meta"] = {"ticker": ticker.upper(), "sector_type": stype, "rule": rule_text}
+    return df.reset_index(drop=True)
+
+
+def fundamental_reaction_study(ticker: str, start=None, end=None, horizons=(1, 5, 20)) -> dict:
+    """Do IMPROVING quarters show different post-disclosure abnormal returns than the others?
+
+    Descriptive comparison only: small groups and single outliers are flagged; no causal claim.
+    """
+    cls = classify_quarter_improvement(ticker, start, end)
+    if cls.empty:
+        return {"ticker": ticker.upper(), "status": "NO_DATA", "warnings": ["no KAP financial reports"]}
+    ret = post_disclosure_returns(ticker, start, end, horizons)
+    df = cls.merge(ret.drop(columns=["publish_ts", "event_day", "base_day"]), on=["ticker", "period"])
+    out = {"ticker": ticker.upper(), "sector_type": cls.attrs["meta"]["sector_type"],
+           "rule": cls.attrs["meta"]["rule"], "peers": ret.attrs["meta"]["peers"],
+           "counts": df["label"].value_counts().to_dict(), "groups": {}, "warnings": [],
+           "causality_note": "association only; better fundamentals do not imply a price rise"}
+    for label, g in df.groupby("label"):
+        grp = {"periods": g["period"].tolist()}
+        for h in horizons:
+            for bench in ("xu100", "peers"):
+                col = f"abn_vs_{bench}_{h}d"
+                v = g.loc[g[f"complete_{h}d"].astype(bool), col].dropna().astype(float)
+                grp[f"{col}"] = {"n": int(len(v)),
+                                 "mean": round(float(v.mean()), 5) if len(v) else None,
+                                 "median": round(float(v.median()), 5) if len(v) else None,
+                                 "positive": int((v > 0).sum())}
+                if len(v) >= 3 and v.abs().max() > 2 * v.drop(v.abs().idxmax()).abs().sum():
+                    out["warnings"].append(f"OUTLIER_DOMINATES: {label} {col} mean is driven by one observation")
+        out["groups"][label] = grp
+        if len(g) < 5:
+            out["warnings"].append(f"SMALL_GROUP: {label} has only {len(g)} quarter(s)")
+    incomplete = [f"{r.period} {h}d" for r in df.itertuples() for h in horizons if not getattr(r, f"complete_{h}d")]
+    if incomplete:
+        out["warnings"].append(f"INCOMPLETE_HORIZONS (window ends after {config.AS_OF}): {incomplete}")
+    out["quarters"] = df
+    return out
+
+
 def post_disclosure_returns(ticker: str, start=None, end=None, horizons=(1, 5, 20), peers=None) -> pd.DataFrame:
     """Stock, XU100 and sector-peer returns from the last close before publication.
 
