@@ -1,0 +1,99 @@
+ticker,yahoo,sector,role,sector_group
+ASELS,ASELS.IS,Technology / Defense,core,Savunma_Makine
+TUPRS,TUPRS.IS,Petroleum / Refining,core,Petrokimya_Endustri
+BIMAS,BIMAS.IS,Retail Trade,core,Perakende
+THYAO,THYAO.IS,Transportation / Airlines,core,Havacilik_Lojistik
+AKBNK,AKBNK.IS,Banking,core,Bankacilik
+KCHOL,KCHOL.IS,Holding / Investment,core,Holding_Yatirim
+EREGL,EREGL.IS,Basic Metals / Steel,core,Demir_Celik_Boru
+TCELL,TCELL.IS,Telecommunications,core,Telekomunikasyon
+CCOLA,CCOLA.IS,Food & Beverage,core,Gida_Icecek
+MGROS,MGROS.IS,Retail Trade,core,Perakende
+SASA,SASA.IS,Chemicals / Plastics,core,Petrokimya_Endustri
+TRALT,TRALT.IS,Mining,core,Madencilik
+FROTO,FROTO.IS,Automotive,core,Otomotiv_YanSanayi
+ENKAI,ENKAI.IS,Construction,core,Insaat_Yapi_Malzemeleri
+PGSUS,PGSUS.IS,Transportation / Airlines,core,Havacilik_Lojistik
+MPARK,MPARK.IS,Healthcare,core,Saglik_Ilac
+EKGYO,EKGYO.IS,Real Estate Investment Trust,core,GYO
+GUBRF,GUBRF.IS,Chemicals / Fertilizer,core,Tarim_Gubre
+TURSG,TURSG.IS,Insurance,core,Sigorta_Araci_Kurum
+ENJSA,ENJSA.IS,Electric Utilities,core,Enerji
+TTKOM,TTKOM.IS,Telecommunications,core,Telekomunikasyon
+OYAKC,OYAKC.IS,Cement,core,Insaat_Yapi_Malzemeleri
+AKSEN,AKSEN.IS,Electric Utilities,core,Enerji
+ISMEN,ISMEN.IS,Brokerage / Capital Markets,core,Sigorta_Araci_Kurum
+ARCLK,ARCLK.IS,Durables / Machinery,core,Dayanikli_Tuketim
+ECILC,ECILC.IS,Healthcare / Pharmaceuticals,core,Saglik_Ilac
+MAVI,MAVI.IS,Retail / Apparel,core,Perakende
+PETKM,PETKM.IS,Petrochemicals,core,Petrokimya_Endustri
+TOASO,TOASO.IS,Automotive,core,Otomotiv_YanSanayi
+KRDMD,KRDMD.IS,Basic Metals / Steel,core,Demir_Celik_Boru
+GARAN,GARAN.IS,Bankacilik,peer,Bankacilik
+ISCTR,ISCTR.IS,Bankacilik,peer,Bankacilik
+YKBNK,YKBNK.IS,Bankacilik,peer,Bankacilik
+VAKBN,VAKBN.IS,Bankacilik,peer,Bankacilik
+HALKB,HALKB.IS,Bankacilik,peer,Bankacilik
+TSKB,TSKB.IS,Bankacilik,peer,Bankacilik
+ALBRK,ALBRK.IS,Bankacilik,peer,Bankacilik
+ANSGR,ANSGR.IS,Sigorta_Araci_Kurum,peer,Sigorta_Araci_Kurum
+ANHYT,ANHYT.IS,Sigorta_Araci_Kurum,peer,Sigorta_Araci_Kurum
+SAHOL,SAHOL.IS,Holding_Yatirim,peer,Holding_Yatirim
+ALARK,ALARK.IS,Holding_Yatirim,peer,Holding_Yatirim
+AGHOL,AGHOL.IS,Holding_Yatirim,peer,Holding_Yatirim
+DOHOL,DOHOL.IS,Holding_Yatirim,peer,Holding_Yatirim
+TKFEN,TKFEN.IS,Holding_Yatirim,peer,Holding_Yatirim
+BERA,BERA.IS,Holding_Yatirim,peer,Holding_Yatirim
+ECZYT,ECZYT.IS,Holding_Yatirim,peer,Holding_Yatirim
+GLYHO,GLYHO.IS,Holding_Yatirim,peer,Holding_Yatirim
+BRYAT,BRYAT.IS,Holding_Yatirim,peer,Holding_Yatirim
+TRMET,TRMET.IS,Madencilik,peer,Madencilik
+TRENJ,TRENJ.IS,Madencilik,peer,Madencilik
+LOGO,LOGO.IS,Bilisim_Yazilim,peer,Bilisim_Yazilim
+MIATK,MIATK.IS,Bilisim_Yazilim,peer,Bilisim_Yazilim
+ARDYZ,ARDYZ.IS,Bilisim_Yazilim,peer,Bilisim_Yazilim
+ISDMR,ISDMR.IS,Demir_Celik_Boru,peer,Demir_Celik_Boru
+CEMTS,CEMTS.IS,Demir_Celik_Boru,peer,Demir_Celik_Boru
+BRSAN,BRSAN.IS,Demir_Celik_Boru,peer,Demir_Celik_Boru
+SISE,SISE.IS,Insaat_Yapi_Malzemeleri,peer,Insaat_Yapi_Malzemeleri
+CIMSA,CIMSA.IS,Insaat_Yapi_Malzemeleri,peer,Insaat_Yapi_Malzemeleri
+AKCNS,AKCNS.IS,Insaat_Yapi_Malzemeleri,peer,Insaat_Yapi_Malzemeleri
+BTCIM,BTCIM.IS,Insaat_Yapi_Malzemeleri,peer,Insaat_Yapi_Malzemeleri
+NUHCM,NUHCM.IS,Insaat_Yapi_Malzemeleri,peer,Insaat_Yapi_Malzemeleri
+TRGYO,TRGYO.IS,GYO,peer,GYO
+SNGYO,SNGYO.IS,GYO,peer,GYO
+ISGYO,ISGYO.IS,GYO,peer,GYO
+ALGYO,ALGYO.IS,GYO,peer,GYO
+DOAS,DOAS.IS,Otomotiv_YanSanayi,peer,Otomotiv_YanSanayi
+TTRAK,TTRAK.IS,Otomotiv_YanSanayi,peer,Otomotiv_YanSanayi
+OTKAR,OTKAR.IS,Otomotiv_YanSanayi,peer,Otomotiv_YanSanayi
+KARSN,KARSN.IS,Otomotiv_YanSanayi,peer,Otomotiv_YanSanayi
+EGEEN,EGEEN.IS,Otomotiv_YanSanayi,peer,Otomotiv_YanSanayi
+BRISA,BRISA.IS,Otomotiv_YanSanayi,peer,Otomotiv_YanSanayi
+GOODY,GOODY.IS,Otomotiv_YanSanayi,peer,Otomotiv_YanSanayi
+JANTS,JANTS.IS,Otomotiv_YanSanayi,peer,Otomotiv_YanSanayi
+VESTL,VESTL.IS,Dayanikli_Tuketim,peer,Dayanikli_Tuketim
+VESBE,VESBE.IS,Dayanikli_Tuketim,peer,Dayanikli_Tuketim
+AYGAZ,AYGAZ.IS,Enerji,peer,Enerji
+ODAS,ODAS.IS,Enerji,peer,Enerji
+ZOREN,ZOREN.IS,Enerji,peer,Enerji
+GWIND,GWIND.IS,Enerji,peer,Enerji
+CANTE,CANTE.IS,Enerji,peer,Enerji
+GESAN,GESAN.IS,Enerji,peer,Enerji
+AYEN,AYEN.IS,Enerji,peer,Enerji
+AKENR,AKENR.IS,Enerji,peer,Enerji
+AKSA,AKSA.IS,Petrokimya_Endustri,peer,Petrokimya_Endustri
+KORDS,KORDS.IS,Petrokimya_Endustri,peer,Petrokimya_Endustri
+HEKTS,HEKTS.IS,Tarim_Gubre,peer,Tarim_Gubre
+EGGUB,EGGUB.IS,Tarim_Gubre,peer,Tarim_Gubre
+AEFES,AEFES.IS,Gida_Icecek,peer,Gida_Icecek
+ULKER,ULKER.IS,Gida_Icecek,peer,Gida_Icecek
+TUKAS,TUKAS.IS,Gida_Icecek,peer,Gida_Icecek
+TATGD,TATGD.IS,Gida_Icecek,peer,Gida_Icecek
+SOKM,SOKM.IS,Perakende,peer,Perakende
+TAVHL,TAVHL.IS,Havacilik_Lojistik,peer,Havacilik_Lojistik
+RYSAS,RYSAS.IS,Havacilik_Lojistik,peer,Havacilik_Lojistik
+CLEBI,CLEBI.IS,Havacilik_Lojistik,peer,Havacilik_Lojistik
+KATMR,KATMR.IS,Savunma_Makine,peer,Savunma_Makine
+SELEC,SELEC.IS,Saglik_Ilac,peer,Saglik_Ilac
+DEVA,DEVA.IS,Saglik_Ilac,peer,Saglik_Ilac

@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Yahoo Finance price cache: kept out until the GitHub repo is private
+data/raw/

@@ -1,0 +1,195 @@
+"""Sector relative strength, laggard ranking and the historical catch-up study.
+
+Definitions (documented in the report):
+* window return r_i(t,h) = close_i(t) / close_i(t-h) - 1   (h trading days)
+* sector median m(t,h)  = median of r_j(t,h) over ALL group members (incl. i)
+* lag score  lag_i(t,h) = r_i(t,h) - m(t,h)          (negative = lagging)
+* forward relative return over f days = fwd_i(t,f) - median over the OTHER peers
+  of fwd_j(t,f)   (did the laggard outperform its peers afterwards?)
+* gap closed within f days  <=>  forward relative return >= -lag_i(t,h)
+"""
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+
+from . import config
+from .data import get_close_panel, get_index_history, load_universe
+
+DEFAULT_WINDOWS = (5, 10, 20, 60)
+
+
+def build_sector_peer_groups(include_peers: bool = True) -> dict[str, list[str]]:
+    """sector_group -> tickers. Falls back to `sector` if no sector_group column."""
+    uni = load_universe()
+    if not include_peers:
+        uni = uni[uni["role"] == "core"]
+    key = "sector_group" if "sector_group" in uni.columns else "sector"
+    return {k: sorted(v["ticker"].tolist()) for k, v in uni.groupby(key)}
+
+
+_TR = str.maketrans("ıİşŞğĞüÜöÖçÇ", "iissgguuoocc")
+
+
+def _norm(s: str) -> str:
+    """'Bankacılık sektörü' -> 'bankacilik sektoru'; underscores become spaces."""
+    return " ".join(s.translate(_TR).lower().replace("_", " ").replace("/", " ").split())
+
+
+def resolve_group(sector: str | None = None, tickers=None) -> tuple[str, list[str]]:
+    """Explicit tickers win; otherwise match a sector_group name (Turkish-insensitive, partial ok)."""
+    if tickers:
+        tickers = [t.strip().upper().replace(".IS", "") for t in tickers]
+        return (sector or "CUSTOM"), tickers
+    if not sector:
+        raise ValueError("Give either a sector name or an explicit ticker list")
+    groups = build_sector_peer_groups()
+    q = _norm(sector).replace(" sektoru", "").replace(" sektor", "").strip()
+    exact = [g for g in groups if _norm(g) == q]
+    partial = [g for g in groups if q in _norm(g) or any(w == q for w in _norm(g).split())]
+    hits = exact or partial
+    if len(hits) == 1:
+        return hits[0], groups[hits[0]]
+    raise ValueError(f"Sector '{sector}' is {'ambiguous' if hits else 'unknown'}: "
+                     f"{hits or sorted(groups)}")
+
+
+def rank_sector_relative_strength(sector: str | None = None, tickers=None, as_of=None,
+                                  windows=DEFAULT_WINDOWS, lag_threshold: float = -0.05) -> dict:
+    """Peer returns, sector median, lag score and rank for each window, as of a date <= AS_OF."""
+    name, members = resolve_group(sector, tickers)
+    as_of = min(pd.Timestamp(as_of or config.AS_OF), pd.Timestamp(config.AS_OF))
+    panel = get_close_panel(members, warmup=True)
+    panel = panel.loc[panel.index <= as_of].dropna(how="all")
+    xu = get_index_history(warmup=True)["close"]
+    xu = xu.loc[xu.index <= as_of]
+    actual_date = panel.index[-1]
+    warnings = []
+    if len(members) < 3:
+        warnings.append(f"SMALL_PEER_GROUP: only {len(members)} members")
+    if actual_date != as_of:
+        warnings.append(f"AS_OF_NOT_TRADING_DAY: last bar used is {actual_date.date()}")
+    result = {"sector": name, "members": members, "as_of": str(actual_date.date()), "windows": {},
+              "warnings": warnings}
+    for h in windows:
+        if len(panel) <= h:
+            continue
+        r = panel.iloc[-1] / panel.iloc[-1 - h] - 1
+        med = float(r.median())
+        xu_r = float(xu.iloc[-1] / xu.iloc[-1 - h] - 1)
+        lag = r - med
+        ranks = r.rank(ascending=False, method="min").astype(int)
+        rows = []
+        for t in members:
+            rows.append({
+                "ticker": t,
+                "return": round(float(r[t]), 5),
+                "lag_vs_sector_median": round(float(lag[t]), 5),
+                "relative_vs_xu100": round(float(r[t] - xu_r), 5),
+                "rank_in_sector": int(ranks[t]),
+                "is_laggard": bool(lag[t] <= lag_threshold),
+            })
+        rows.sort(key=lambda x: x["lag_vs_sector_median"])
+        result["windows"][f"{h}d"] = {
+            "start_date": str(panel.index[-1 - h].date()),
+            "end_date": str(panel.index[-1].date()),
+            "sector_median_return": round(med, 5),
+            "xu100_return": round(xu_r, 5),
+            "sector_strong": bool(med > 0 and med >= xu_r),
+            "most_lagging": rows[0]["ticker"],
+            "peers": rows,
+        }
+    return result
+
+
+def catchup_events(panel: pd.DataFrame, xu: pd.Series, window: int = 20, lag_threshold: float = -0.05,
+                   forward=(5, 10, 20), require_strong_sector: bool = True, only_worst: bool = True,
+                   episode_gap: int = 10, start=None, end=None) -> pd.DataFrame:
+    """Historical laggard events and what happened afterwards (pure function, testable)."""
+    r = panel / panel.shift(window) - 1
+    med = r.median(axis=1)
+    lag = r.sub(med, axis=0)
+    xu = xu.reindex(panel.index).ffill()
+    xu_r = xu / xu.shift(window) - 1
+    strong = (med > 0) & (med >= xu_r)
+    worst = lag.eq(lag.min(axis=1), axis=0)
+    start = pd.Timestamp(start or config.ANALYSIS_START)
+    end = pd.Timestamp(end or config.AS_OF)
+    rows = []
+    for t in panel.columns:
+        flag = lag[t] <= lag_threshold
+        if require_strong_sector:
+            flag &= strong
+        if only_worst:
+            flag &= worst[t]
+        flag = flag.fillna(False)
+        recent = flag.shift(1).rolling(episode_gap, min_periods=1).max().fillna(0).astype(bool)
+        flag = flag & ~recent & (panel.index >= start) & (panel.index <= end)
+        others = [c for c in panel.columns if c != t]
+        for d in panel.index[flag.to_numpy()]:
+            i = panel.index.get_loc(d)
+            row = {"date": d, "ticker": t, "window_return": r.at[d, t], "sector_median": med.at[d],
+                   "lag": lag.at[d, t], "xu100_window_return": xu_r.at[d]}
+            for f in forward:
+                if i + f < len(panel):
+                    own = panel[t].iloc[i + f] / panel[t].iloc[i] - 1
+                    peer = float((panel[others].iloc[i + f] / panel[others].iloc[i] - 1).median())
+                    rel = own - peer
+                    row[f"fwd_ret_{f}d"] = own
+                    row[f"fwd_rel_{f}d"] = rel
+                    row[f"gap_closed_{f}d"] = bool(rel >= -row["lag"])
+                else:
+                    row[f"fwd_ret_{f}d"] = row[f"fwd_rel_{f}d"] = np.nan
+                    row[f"gap_closed_{f}d"] = None
+            rows.append(row)
+    ev = pd.DataFrame(rows)
+    return ev.sort_values("date").reset_index(drop=True) if len(ev) else ev
+
+
+def laggard_catchup_study(sector: str | None = None, tickers=None, window: int = 20,
+                          lag_threshold: float = -0.05, forward=(5, 10, 20), start=None, end=None,
+                          require_strong_sector: bool = True, only_worst: bool = True,
+                          episode_gap: int = 10) -> dict:
+    """Did past laggards in this peer group catch up within 5/10/20 days? Includes false positives."""
+    name, members = resolve_group(sector, tickers)
+    panel = get_close_panel(members, warmup=True).dropna(how="all")
+    xu = get_index_history(warmup=True)["close"]
+    ev = catchup_events(panel, xu, window, lag_threshold, forward, require_strong_sector, only_worst,
+                        episode_gap, start, end)
+    out = {"sector": name, "members": members, "window": window, "lag_threshold": lag_threshold,
+           "period": [str(pd.Timestamp(start or config.ANALYSIS_START).date()),
+                      str(pd.Timestamp(end or config.AS_OF).date())],
+           "rules": {"require_strong_sector": require_strong_sector, "only_worst": only_worst,
+                     "episode_gap": episode_gap},
+           "n_events": int(len(ev)), "horizons": {}, "by_ticker": {}, "warnings": []}
+    for f in forward:
+        done = ev[ev[f"fwd_rel_{f}d"].notna()] if len(ev) else ev
+        n = len(done)
+        hits = int((done[f"fwd_rel_{f}d"] > 0).sum()) if n else 0
+        closed = int(done[f"gap_closed_{f}d"].astype(bool).sum()) if n else 0
+        out["horizons"][f"{f}d"] = {
+            "n_complete": int(n),
+            "n_incomplete": int(len(ev) - n),
+            "hit_rate_outperformed_peers": round(hits / n, 4) if n else None,
+            "gap_closed_rate": round(closed / n, 4) if n else None,
+            "false_positives_kept_underperforming": int(n - hits),
+            "false_positive_rate": round((n - hits) / n, 4) if n else None,
+            "mean_relative_return": round(float(done[f"fwd_rel_{f}d"].mean()), 5) if n else None,
+            "median_relative_return": round(float(done[f"fwd_rel_{f}d"].median()), 5) if n else None,
+        }
+    if len(ev):
+        last_f = f"fwd_rel_{max(forward)}d"
+        for t, g in ev.groupby("ticker"):
+            done = g[g[last_f].notna()]
+            out["by_ticker"][t] = {"n_events": int(len(g)),
+                                   f"hit_rate_{max(forward)}d": round(float((done[last_f] > 0).mean()), 4) if len(done) else None}
+        fp = ev[ev[last_f] <= 0]
+        out["false_positive_examples"] = [
+            {"date": str(r.date.date()), "ticker": r.ticker, "lag": round(r.lag, 5),
+             f"fwd_rel_{max(forward)}d": round(getattr(r, last_f), 5)} for r in fp.itertuples()][:10]
+    if len(ev) < config.MIN_EVENTS_WARNING:
+        out["warnings"].append(f"SMALL_SAMPLE: only {len(ev)} historical laggard events")
+    if len(members) < 3:
+        out["warnings"].append(f"SMALL_PEER_GROUP: only {len(members)} members")
+    out["events"] = ev
+    return out
