@@ -1,4 +1,4 @@
-﻿"""Weekday and multi-day return patterns with in-sample / out-of-sample checks.
+"""Weekday and multi-day return patterns with in-sample / out-of-sample checks.
 
 Pattern syntax
 * weekday-anchored:  "MON-,TUE-,WED- => THU+,FRI+"   (same calendar week, all days must trade)

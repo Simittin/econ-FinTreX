@@ -1,4 +1,4 @@
-﻿"""Strategy specs (JSON-like dicts) -> signals [date, ticker] -> run_backtest.
+"""Strategy specs (JSON-like dicts) -> signals [date, ticker] -> run_backtest.
 
 Supported spec types:
   {"type": "technical_event", "tickers": ["ASELS"], "event": "BB_LOWER_TOUCH",
