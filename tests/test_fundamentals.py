@@ -46,8 +46,14 @@ def test_post_disclosure_returns_never_use_post_as_of_prices():
 @needs_kap
 def test_missing_ticker_is_explicit():
     from bist_harness.fundamentals import get_fundamental_metrics
-    df = get_fundamental_metrics("TRALT")
+    df = get_fundamental_metrics("NOSUCH")        # a code with no KAP financial reports
     assert df.empty and df.attrs["meta"]["status"] == "NO_DATA"
+
+
+@needs_kap
+def test_renamed_koza_tickers_are_covered():
+    cal = load_report_calendar("TRALT")
+    assert len(cal) >= 14 and str(cal["event_day"].max().date()) <= config.AS_OF
 
 
 @needs_kap

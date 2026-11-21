@@ -34,10 +34,15 @@ def _unit(currency: str | None) -> float:
     return float(head.replace(".", "")) if head.replace(".", "").isdigit() else 1.0
 
 
+# Renamed tickers (Koza group, 2025): older disclosures may carry the former code.
+TICKER_ALIASES = {"KOZAL": "TRALT", "KOZAA": "TRMET", "IPEKE": "TRENJ"}
+
+
 def _match_tickers(stock_code: str | None, universe: set[str]) -> list[str]:
     if not stock_code:
         return []
-    return [c.strip() for c in stock_code.split(",") if c.strip() in universe]
+    codes = [TICKER_ALIASES.get(c.strip(), c.strip()) for c in stock_code.split(",")]
+    return list(dict.fromkeys(c for c in codes if c in universe))
 
 
 def build_kap_index(src_dir: str | Path) -> tuple[pd.DataFrame, pd.DataFrame]:
