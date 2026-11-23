@@ -1,0 +1,380 @@
+"""The 15 MCP tools of the project document (section 22), as JSON-in / JSON-out functions.
+
+Names match the document exactly; extra analyses are parameters of these tools (user decision
+2026-11-23) instead of separate tools:
+  * get_macro_context(ticker=...)        -> also the FX / stock-return relationship (question 5)
+  * calculate_fundamental_change(...)    -> also improving-quarter labels and post-disclosure
+                                            abnormal returns vs XU100 and peers (question 4)
+  * run_backtest(type='sector_catchup')  -> also hit rate / gap-closed rate / false positives (question 1)
+
+Every output is a plain dict (JSON-serialisable, compact enough for a small local LLM) with
+"tool", "inputs" and "warnings". Dates after AS_OF are clamped and reported, never used.
+"""
+from __future__ import annotations
+
+import math
+from datetime import date, datetime
+
+import numpy as np
+import pandas as pd
+
+from . import config
+
+TOOL_NAMES = [
+    "get_stock_history", "get_index_history", "calculate_indicators", "detect_reversal_events",
+    "find_support_resistance", "rank_sector_relative_strength", "test_weekday_pattern",
+    "get_fundamental_metrics", "calculate_fundamental_change", "get_macro_context", "get_news_events",
+    "get_speech_features", "run_backtest", "check_data_quality", "build_evidence_bundle",
+]
+
+
+# ----------------------------------------------------------------------------- helpers
+def to_json(x, nd: int = 5):
+    """numpy/pandas -> plain python; NaN -> None; floats rounded; dates -> 'YYYY-MM-DD'."""
+    if isinstance(x, dict):
+        return {str(k): to_json(v, nd) for k, v in x.items()}
+    if isinstance(x, (list, tuple, set, frozenset)):
+        return [to_json(v, nd) for v in x]
+    if isinstance(x, pd.DataFrame):   # compact table: column names once, then one list per row
+        return {"columns": [str(c) for c in x.columns],
+                "rows": [[to_json(v, nd) for v in r] for r in x.itertuples(index=False, name=None)]}
+    if isinstance(x, pd.Series):
+        return to_json(x.to_dict(), nd)
+    if isinstance(x, (pd.Timestamp, datetime)):
+        if pd.isna(x):
+            return None
+        return x.strftime("%Y-%m-%d %H:%M:%S") if (x.hour or x.minute or x.second) else x.strftime("%Y-%m-%d")
+    if isinstance(x, date):
+        return x.isoformat()
+    if isinstance(x, (np.integer,)):
+        return int(x)
+    if isinstance(x, (np.bool_, bool)):
+        return bool(x)
+    if isinstance(x, (np.floating, float)):
+        return None if math.isnan(x) or math.isinf(x) else round(float(x), nd)
+    if x is pd.NaT:
+        return None
+    return x
+
+
+def _dates(start, end, warnings: list, default_start=config.ANALYSIS_START):
+    s = pd.Timestamp(start or default_start)
+    e_req = pd.Timestamp(end or config.AS_OF)
+    e = min(e_req, pd.Timestamp(config.AS_OF))
+    if e_req > e:
+        warnings.append(f"END_CLAMPED_TO_AS_OF: requested end {e_req.date()} > analysis date {config.AS_OF}")
+    if s > e:
+        raise ValueError(f"start {s.date()} is after end {e.date()}")
+    return s, e
+
+
+def _wrap(tool: str, inputs: dict, fn):
+    """Run a tool body; errors become a structured error output instead of an exception."""
+    warnings: list[str] = []
+    try:
+        body = fn(warnings)
+    except Exception as ex:
+        return {"tool": tool, "inputs": to_json(inputs), "error": f"{type(ex).__name__}: {ex}",
+                "as_of": config.AS_OF, "warnings": warnings}
+    body = to_json(body)
+    body["warnings"] = warnings + list(body.pop("warnings", []) or [])
+    return {"tool": tool, "inputs": to_json(inputs), "as_of": config.AS_OF, **body}
+
+
+def _price_summary(df: pd.DataFrame, last_n: int) -> dict:
+    c = df["close"]
+    return {"first_date": df.index[0], "last_date": df.index[-1], "n_bars": len(df),
+            "first_close": c.iloc[0], "last_close": c.iloc[-1], "period_return": c.iloc[-1] / c.iloc[0] - 1,
+            "min_close": c.min(), "min_close_date": c.idxmin(), "max_close": c.max(), "max_close_date": c.idxmax(),
+            "annualized_volatility": c.pct_change(fill_method=None).std() * np.sqrt(252),
+            "last_bars": df.tail(last_n)[["open", "high", "low", "close", "volume"]].reset_index()}
+
+
+# ----------------------------------------------------------------------------- market data
+def get_stock_history(ticker: str, start: str | None = None, end: str | None = None, last_n: int = 5) -> dict:
+    """Adjusted daily OHLCV summary of one BIST stock for [start, end] (end <= 2026-09-10)."""
+    from .data import get_stock_history as _h
+
+    def body(w):
+        s, e = _dates(start, end, w)
+        df = _h(ticker, s, e)
+        if df.empty:
+            raise ValueError(f"no price data for {ticker} in {s.date()}..{e.date()}")
+        meta = df.attrs["meta"]
+        for a in meta.get("corporate_action_adjustments", []):
+            w.append(f"PRICE_ADJUSTED_FOR_CAPITAL_INCREASE: before {a['break_date']} divided by {a['factor']}")
+        return {"ticker": meta["ticker"], "source": meta["source"], **_price_summary(df, last_n)}
+    return _wrap("get_stock_history", {"ticker": ticker, "start": start, "end": end}, body)
+
+
+def get_index_history(index: str = "XU100", start: str | None = None, end: str | None = None, last_n: int = 5) -> dict:
+    """Benchmark index (default XU100) summary for [start, end]."""
+    from .data import get_index_history as _i
+
+    def body(w):
+        s, e = _dates(start, end, w)
+        df = _i(index if index.upper() != "XU100" else config.INDEX_SYMBOL, s, e)
+        return {"index": index.upper(), **_price_summary(df, last_n)}
+    return _wrap("get_index_history", {"index": index, "start": start, "end": end}, body)
+
+
+# ----------------------------------------------------------------------------- technicals
+def calculate_indicators(ticker: str, date: str | None = None, config_overrides: dict | None = None) -> dict:
+    """Indicator values and states (trend, momentum, volatility, Supertrend, KAMA, Ichimoku) on a date."""
+    from .data import get_index_history as _i, get_stock_history as _h
+    from .events import DEFAULT_EVENT_CONFIG, add_context
+    from .indicators import DEFAULT_CONFIG, calculate_indicators as _ci
+
+    def body(w):
+        _, d = _dates(config.WARMUP_START, date, w, config.WARMUP_START)
+        ind = _ci(_h(ticker, warmup=True), config_overrides)
+        ctx = add_context(ind, _i(warmup=True), DEFAULT_EVENT_CONFIG)
+        ctx = ctx[ctx.index <= d]
+        row = ctx.iloc[-1]
+        if ctx.index[-1] != d:
+            w.append(f"DATE_NOT_TRADING_DAY: used last bar {ctx.index[-1].date()}")
+        keep = ["close", "sma_20", "sma_50", "sma_200", "ema_12", "ema_26", "rsi", "macd", "macd_signal", "macd_hist",
+                "bb_lower", "bb_mid", "bb_upper", "bb_pctb", "bb_width", "atr", "atr_pct", "kama", "kama_slope_5",
+                "supertrend", "ichi_tenkan", "ichi_kijun", "ichi_cloud_top", "ichi_cloud_bottom", "volume_ratio",
+                "vol_20d"]
+        states = ["rsi_state", "volume_regime", "supertrend_state", "kama_state", "ichi_state", "market_trend",
+                  "vol_regime"]
+        return {"ticker": ticker.upper(), "date": ctx.index[-1], "values": {k: row[k] for k in keep},
+                "states": {k: row[k] for k in states},
+                "price_vs": {"sma_50": "ABOVE" if row["close"] > row["sma_50"] else "BELOW",
+                             "sma_200": "ABOVE" if row["close"] > row["sma_200"] else "BELOW",
+                             "kama": "ABOVE" if row["close"] > row["kama"] else "BELOW"},
+                "config": {**DEFAULT_CONFIG, **(config_overrides or {})}}
+    return _wrap("calculate_indicators", {"ticker": ticker, "date": date}, body)
+
+
+def _compact_conditions(cond: dict) -> dict:
+    out = {}
+    for name, s in cond.items():
+        out[name] = {k: s.get(k) for k in ("n_events", "n_complete", "n_incomplete", "success_5d", "failure_5d",
+                                           "success_rate_5d")}
+        out[name]["mean_strength_5d"] = s["horizons"].get("5d", {}).get("mean_reversal_strength")
+        if name == "ALL":
+            out[name]["horizons"] = s["horizons"]
+            out[name]["incomplete_dates"] = s["incomplete_dates"]
+        if s["warnings"]:
+            out[name]["warnings"] = s["warnings"]
+    return out
+
+
+def detect_reversal_events(ticker: str, event: str = "BB_LOWER_TOUCH", start: str | None = None,
+                           end: str | None = None, conditions: dict | None = None) -> dict:
+    """Count a technical event family, its 5-day success/failure and 1/3/5/10-day reversal strength,
+    for all episodes and under single/combined conditions (RSI low, high volume, Supertrend, Ichimoku, regime)."""
+    from .events import EVENT_FAMILIES, reversal_event_report
+
+    def body(w):
+        if event not in EVENT_FAMILIES:
+            raise ValueError(f"unknown event '{event}'. Allowed: {sorted(EVENT_FAMILIES)}")
+        s, e = _dates(start, end, w)
+        rep = reversal_event_report(ticker, event, s, e, conditions)
+        rep["conditions"] = _compact_conditions(rep["conditions"])
+        rep["expected_direction"] = {1: "UP", -1: "DOWN", 0: "NONE"}[EVENT_FAMILIES[event]]
+        return rep
+    return _wrap("detect_reversal_events", {"ticker": ticker, "event": event, "start": start, "end": end}, body)
+
+
+def find_support_resistance(ticker: str, date: str | None = None, tolerance: float = 0.015, top_n: int = 6) -> dict:
+    """Support/resistance zones known on a date (confirmed pivots only) with touch count and strength."""
+    from .data import get_stock_history as _h
+    from .sr import find_support_resistance as _sr
+
+    def body(w):
+        _, d = _dates(config.WARMUP_START, date, w, config.WARMUP_START)
+        df = _h(ticker, warmup=True)
+        lv = _sr(df[df.index <= d], tolerance=tolerance)
+        last = df[df.index <= d]["close"].iloc[-1]
+        return {"ticker": ticker.upper(), "date": df[df.index <= d].index[-1], "last_close": last,
+                "levels": lv.head(top_n)}
+    return _wrap("find_support_resistance", {"ticker": ticker, "date": date, "tolerance": tolerance}, body)
+
+
+# ----------------------------------------------------------------------------- sector / calendar
+def rank_sector_relative_strength(sector: str | None = None, tickers: list[str] | None = None,
+                                  date: str | None = None, windows: list[int] | None = None) -> dict:
+    """Peer returns, sector median, lag score (stock - sector median) and rank per window, as of a date.
+    Give an explicit ticker list when the question names the peers."""
+    from .sector import rank_sector_relative_strength as _r
+
+    def body(w):
+        _, d = _dates(config.WARMUP_START, date, w, config.WARMUP_START)
+        return _r(sector, tickers, d, tuple(windows or (5, 10, 20, 60)))
+    return _wrap("rank_sector_relative_strength", {"sector": sector, "tickers": tickers, "date": date,
+                                                   "windows": windows}, body)
+
+
+def test_weekday_pattern(ticker: str, pattern: str, in_sample_start: str | None = None,
+                         in_sample_end: str | None = None, out_sample_start: str | None = None,
+                         out_sample_end: str | None = None, n_patterns_tested: int = 1) -> dict:
+    """Weekday / multi-day pattern test: occurrences, conditional vs unconditional returns, binomial and
+    t-test p-values, cost-adjusted mean, separately in-sample and out-of-sample, plus a stability verdict."""
+    from .patterns import test_weekday_pattern as _t
+
+    def body(w):
+        s, e = _dates(in_sample_start, in_sample_end, w)
+        oos = None
+        if out_sample_start:
+            os_, oe = _dates(out_sample_start, out_sample_end, w)
+            oos = (os_, oe)
+        res = _t(ticker, pattern, (s, e), oos, n_patterns_tested)
+        for p in res["periods"].values():
+            p["weekday_table"] = [{k: r[k] for k in ("day", "n", "mean", "positive_share", "bonferroni_p")}
+                                  for r in p.get("weekday_table", [])]
+        return res
+    return _wrap("test_weekday_pattern", {"ticker": ticker, "pattern": pattern, "in_sample": [in_sample_start, in_sample_end],
+                                          "out_sample": [out_sample_start, out_sample_end]}, body)
+
+
+# ----------------------------------------------------------------------------- fundamentals
+def get_fundamental_metrics(ticker: str, start: str | None = None, end: str | None = None,
+                            metrics: list[str] | None = None) -> dict:
+    """Point-in-time quarterly metrics from ORIGINAL KAP filings published in [start, end], with the
+    KAP publication time and the event day. Banks/insurers get sector-specific metrics."""
+    from .fundamentals import DEFAULT_CHANGE_METRICS, get_fundamental_metrics as _g
+
+    def body(w):
+        s, e = _dates(start, end, w)
+        df = _g(ticker, start=s, end=e)
+        meta = df.attrs.get("meta", {})
+        if df.empty:
+            return {"ticker": ticker.upper(), "status": meta.get("status", "NO_DATA"),
+                    "reason": meta.get("reason", f"no report published in {s.date()}..{e.date()}"), "quarters": []}
+        stype = df["sector_type"].iloc[-1]
+        cols = metrics or (DEFAULT_CHANGE_METRICS[stype] + (["ebitda_ttm", "net_debt", "net_profit_q"]
+                                                            if stype == "INDUSTRIAL" else ["net_profit_q"]))
+        base = ["period", "period_end", "publish_ts", "event_day", "published_after_close"]
+        q = df[base + [c for c in cols if c in df.columns]]
+        flags = [f"{r.period}: {r.warnings}" for r in df.itertuples() if r.warnings]
+        return {"ticker": ticker.upper(), "status": "OK", "sector_type": stype, "source": meta.get("source"),
+                "units": "TL in the purchasing power of each report (TMS 29); ratios are unit-free",
+                "quarters": q, "warnings": [f"DATA_NOTE {f}" for f in flags][:6]}
+    return _wrap("get_fundamental_metrics", {"ticker": ticker, "start": start, "end": end, "metrics": metrics}, body)
+
+
+def calculate_fundamental_change(ticker: str, start: str | None = None, end: str | None = None,
+                                 metrics: list[str] | None = None, include_price_reaction: bool = True,
+                                 horizons: list[int] | None = None) -> dict:
+    """QoQ / YoY changes of quarterly metrics for reports published in [start, end]; IMPROVING /
+    NOT_IMPROVING / UNDETERMINED label per quarter; post-disclosure 1/5/20-day returns and abnormal returns
+    vs XU100 and the sector peer basket; comparison of improving vs other quarters (association only)."""
+    from .fundamentals import (IMPROVEMENT_RULES, calculate_fundamental_change as _c, fundamental_reaction_study,
+                               get_fundamental_metrics as _g)
+
+    def body(w):
+        s, e = _dates(start, end, w)
+        hz = tuple(horizons or (1, 5, 20))
+        full = _g(ticker)
+        if full.empty:
+            return {"ticker": ticker.upper(), "status": "NO_DATA", "quarters": []}
+        # default: the two metrics of the improving-quarter rule (e.g. EBITDA margin and Net Debt/EBITDA)
+        rule = IMPROVEMENT_RULES[full["sector_type"].iloc[-1]]
+        mets = metrics or [rule["profit"][0], rule["risk"][0]]
+        ch = _c(ticker, s, e, mets)
+        if ch.empty:
+            return {"ticker": ticker.upper(), "status": "NO_DATA", "quarters": []}
+        out = {"ticker": ticker.upper(), "status": "OK", "change_rule": ch.attrs["meta"]["change_rule"],
+               "changes": ch.drop(columns=["base_day", "event_day", "ticker", "sector_type"])}
+        if include_price_reaction:
+            st = fundamental_reaction_study(ticker, s, e, hz)
+            q = st.pop("quarters")
+            cols = ["period", "label", "reason", "event_day", "base_day"]
+            for h in hz:
+                cols += [f"ret_{h}d", f"abn_vs_xu100_{h}d", f"abn_vs_peers_{h}d", f"complete_{h}d"]
+            cols.append(f"end_day_{max(hz)}d")
+            out["improvement_rule"] = st["rule"]
+            out["peers"] = st["peers"]
+            out["quarters"] = q[[c for c in cols if c in q.columns]]
+            out["group_comparison"] = st["groups"]
+            out["counts"] = st["counts"]
+            out["causality_note"] = st["causality_note"]
+            out["warnings"] = st["warnings"]
+        return out
+    return _wrap("calculate_fundamental_change", {"ticker": ticker, "start": start, "end": end, "metrics": metrics,
+                                                  "include_price_reaction": include_price_reaction}, body)
+
+
+# ----------------------------------------------------------------------------- macro / context
+def get_macro_context(start: str | None = None, end: str | None = None, ticker: str | None = None,
+                      fx: str = "usdtry") -> dict:
+    """USD/TRY, EUR/TRY, TCMB policy rate, TÜİK CPI and Fed target range for [start, end], using only
+    data published by 2026-09-10. With `ticker`, also the historical FX-change vs stock-return relationship
+    (same week and next week)."""
+    from .macro import fx_stock_relationship, get_macro_context as _m
+
+    def body(w):
+        s, e = _dates(start, end, w)
+        m = _m(s, e)
+        if "cpi" in m["series"]:
+            m["series"]["cpi"]["monthly"] = m["series"]["cpi"]["monthly"][-6:]
+        if ticker:
+            m["fx_stock_relationship"] = fx_stock_relationship(ticker, s, e, fx)
+        return m
+    return _wrap("get_macro_context", {"start": start, "end": end, "ticker": ticker, "fx": fx}, body)
+
+
+def get_news_events(ticker: str | None = None, topic: str | None = None, start: str | None = None,
+                    end: str | None = None) -> dict:
+    """Timestamped, legally accessible news/event metadata (not connected yet)."""
+    return _wrap("get_news_events", {"ticker": ticker, "topic": topic, "start": start, "end": end},
+                 lambda w: {"status": "NOT_AVAILABLE", "events": [],
+                            "warnings": ["NEWS_COVERAGE_SPARSE: no news source connected; do not use news evidence"]})
+
+
+def get_speech_features(source_id: str | None = None) -> dict:
+    """Transcript-derived topics/claims/stance of instructor-approved videos (not connected yet)."""
+    return _wrap("get_speech_features", {"source_id": source_id},
+                 lambda w: {"status": "NOT_AVAILABLE", "features": [],
+                            "warnings": ["SPEECH_NOT_AVAILABLE: no approved transcripts loaded"]})
+
+
+# ----------------------------------------------------------------------------- verification
+def run_backtest(strategy: dict, start: str | None = None, end: str | None = None) -> dict:
+    """Backtest a strategy spec with next-open execution, 4 cost scenarios and XU100 / buy-and-hold
+    benchmarks. strategy.type: 'technical_event' | 'sector_catchup' | 'weekday'.
+    For 'sector_catchup' the output also has the catch-up study (5/10/20-day hit rate, gap-closed rate,
+    false positives)."""
+    from .sector import laggard_catchup_study
+    from .strategies import backtest_strategy
+
+    def body(w):
+        s, e = _dates(start, end, w)
+        res = backtest_strategy(strategy, s, e)
+        trades = res.pop("trades")
+        done = trades[trades["complete"]] if len(trades) else trades
+        res["trades_sample"] = (done[["ticker", "signal_date", "entry_date", "exit_date", "gross_return"]].tail(10)
+                                if len(done) else [])
+        if strategy.get("type") == "sector_catchup":
+            study = laggard_catchup_study(strategy.get("sector"), strategy.get("tickers"), strategy.get("window", 20),
+                                          strategy.get("lag_threshold", -0.05), start=s, end=e)
+            study.pop("events")
+            res["catchup_study"] = study
+        return res
+    return _wrap("run_backtest", {"strategy": strategy, "start": start, "end": end}, body)
+
+
+def check_data_quality(tickers: list[str] | None = None, start: str | None = None, end: str | None = None,
+                       needs_fundamentals: bool = False, needs_macro: bool = False,
+                       bundle: dict | None = None) -> dict:
+    """Data quality / risk gate: PASS, PASS_WITH_WARNINGS, INVESTIGATE, ANALYSIS_UNSAFE or HARD_BLOCK."""
+    from .quality import check_data_quality as _q
+
+    def body(w):
+        s, e = _dates(start, end, w)
+        return _q(bundle, tickers or [], s, e, needs_fundamentals=needs_fundamentals, needs_macro=needs_macro)
+    return _wrap("check_data_quality", {"tickers": tickers, "start": start, "end": end,
+                                        "needs_fundamentals": needs_fundamentals, "needs_macro": needs_macro}, body)
+
+
+def build_evidence_bundle(analysis_id: str) -> dict:
+    """Full observed context and committed evidence set of an analysis (provided by the harness)."""
+    def body(w):
+        raise RuntimeError("evidence bundles are built by the harness session (bist_harness.harness)")
+    return _wrap("build_evidence_bundle", {"analysis_id": analysis_id}, body)
+
+
+REGISTRY = {name: globals()[name] for name in TOOL_NAMES}

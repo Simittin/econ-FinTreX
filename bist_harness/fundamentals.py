@@ -122,8 +122,30 @@ def _raw_reports(ticker: str, as_of=None) -> list[tuple[pd.Series, dict]]:
     return out
 
 
+_METRICS_CACHE: dict = {}
+
+
 def get_fundamental_metrics(ticker: str, as_of=None, start=None, end=None) -> pd.DataFrame:
-    """Point-in-time metrics per fiscal period (only reports published <= as_of <= AS_OF)."""
+    """Point-in-time metrics per fiscal period (only reports published <= as_of <= AS_OF).
+
+    The full table is computed once per (ticker, as_of) and cached; callers get a copy.
+    """
+    key = (ticker.upper(), str(min(pd.Timestamp(as_of or config.AS_OF), pd.Timestamp(config.AS_OF)).date()))
+    if key not in _METRICS_CACHE:
+        _METRICS_CACHE[key] = _compute_metrics(ticker, as_of)
+    full = _METRICS_CACHE[key]
+    df = full.copy()
+    df.attrs = dict(full.attrs)
+    if df.empty or not (start or end):
+        return df
+    s = pd.Timestamp(start or "1900-01-01").date()
+    e = pd.Timestamp(end or config.AS_OF).date()
+    df = df[(df["event_day"].notna()) & (df["publish_ts"].dt.date >= s) & (df["publish_ts"].dt.date <= e)]
+    df.attrs = dict(full.attrs)
+    return df.reset_index(drop=True)
+
+
+def _compute_metrics(ticker: str, as_of=None) -> pd.DataFrame:
     reps = _raw_reports(ticker, as_of)
     if not reps:
         df = pd.DataFrame()
@@ -260,10 +282,6 @@ def get_fundamental_metrics(ticker: str, as_of=None, start=None, end=None) -> pd
         row["warnings"] = ";".join(dict.fromkeys(flags))
         rows.append(row)
     df = pd.DataFrame(rows)
-    if start or end:
-        s = pd.Timestamp(start or "1900-01-01").date()
-        e = pd.Timestamp(end or config.AS_OF).date()
-        df = df[(df["event_day"].notna()) & (df["publish_ts"].dt.date >= s) & (df["publish_ts"].dt.date <= e)]
     df.attrs["meta"] = {"ticker": ticker.upper(), "status": "OK", "source": "KAP original XBRL (first publication)",
                         "as_of": str(min(pd.Timestamp(as_of or config.AS_OF), pd.Timestamp(config.AS_OF)).date())}
     return df.reset_index(drop=True)
