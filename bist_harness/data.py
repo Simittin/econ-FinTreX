@@ -71,9 +71,47 @@ def _prepare(raw: pd.DataFrame) -> pd.DataFrame:
     for col in ("open", "high", "low"):
         out[col] = df[col] * factor
     out["close"] = df["adj_close"]
-    out["volume"] = df["volume"]
+    out["volume"] = df["volume"].astype(float)
     out["raw_close"] = df["close"]
     return out
+
+
+def load_corporate_actions() -> pd.DataFrame:
+    """Capital increases Yahoo left unadjusted, with ratios taken from KAP (config/corporate_actions.csv)."""
+    path = config.CONFIG_DIR / "corporate_actions.csv"
+    if not path.exists():
+        return pd.DataFrame(columns=["ticker", "break_date", "action", "capital_ratio", "subscription_price"])
+    ca = pd.read_csv(path, parse_dates=["break_date"])
+    return ca
+
+
+def _apply_corporate_actions(ticker: str, df: pd.DataFrame) -> tuple[pd.DataFrame, list[dict]]:
+    """Divide prices before each break date by the adjustment factor (volume multiplied).
+
+    bonus  : factor = capital ratio k
+    rights : factor = P_cum / TERP, TERP = (P_cum + (k - 1) * S) / k, S = subscription price (1 TL nominal)
+    raw_close is left untouched (it is the traded price, used with issued capital for market value).
+    """
+    ca = load_corporate_actions()
+    ca = ca[ca["ticker"] == ticker]
+    applied = []
+    for a in ca.itertuples():
+        before = df.index < a.break_date
+        if not before.any() or before.all():
+            continue
+        p_cum = float(df.loc[before, "raw_close"].iloc[-1])
+        k = float(a.capital_ratio)
+        if a.action == "rights":
+            terp = (p_cum + (k - 1) * float(a.subscription_price)) / k
+            factor = p_cum / terp
+        else:
+            factor = k
+        for col in ("open", "high", "low", "close"):
+            df.loc[before, col] = df.loc[before, col] / factor
+        df.loc[before, "volume"] = df.loc[before, "volume"] * factor
+        applied.append({"break_date": str(a.break_date.date()), "action": a.action,
+                        "capital_ratio": k, "factor": round(factor, 4)})
+    return df, applied
 
 
 def get_stock_history(ticker: str, start=None, end=None, warmup: bool = False,
@@ -85,10 +123,11 @@ def get_stock_history(ticker: str, start=None, end=None, warmup: bool = False,
     """
     symbol = to_yahoo_symbol(ticker)
     start, end, clamped = _clamp_dates(start, end, warmup)
-    df = _prepare(_load_raw(symbol, refresh))
+    tkr = ticker.upper().replace(".IS", "")
+    df, applied = _apply_corporate_actions(tkr, _prepare(_load_raw(symbol, refresh)))
     df = df.loc[(df.index >= start) & (df.index <= end)]
     df.attrs["meta"] = {
-        "ticker": ticker.upper().replace(".IS", ""),
+        "ticker": tkr,
         "symbol": symbol,
         "source": "Yahoo Finance (yfinance), adjusted for splits/dividends",
         "start": df.index.min().strftime("%Y-%m-%d") if len(df) else None,
@@ -96,8 +135,29 @@ def get_stock_history(ticker: str, start=None, end=None, warmup: bool = False,
         "rows": int(len(df)),
         "as_of": config.AS_OF,
         "end_clamped_to_as_of": bool(clamped),
+        "corporate_action_adjustments": applied,
     }
     return df
+
+
+_CALENDAR = None
+
+
+def trading_calendar() -> pd.DatetimeIndex:
+    """BIST trading days <= AS_OF: dates on which at least half of the universe has a bar.
+
+    Used instead of the XU100 series, which on Yahoo misses some real sessions (e.g. 25 December).
+    """
+    global _CALENDAR
+    if _CALENDAR is None:
+        counts = pd.Series(dtype=float)
+        tickers = load_universe()["ticker"].tolist()
+        for t in tickers:
+            idx = _prepare(_load_raw(to_yahoo_symbol(t))).index
+            counts = counts.add(pd.Series(1.0, index=idx), fill_value=0)
+        cal = counts[counts >= len(tickers) / 2].index
+        _CALENDAR = cal[cal <= pd.Timestamp(config.AS_OF)]
+    return _CALENDAR
 
 
 def get_index_history(index: str = config.INDEX_SYMBOL, start=None, end=None,

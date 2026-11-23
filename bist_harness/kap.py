@@ -17,7 +17,7 @@ from pathlib import Path
 import pandas as pd
 
 from . import config
-from .data import get_index_history, load_universe
+from .data import load_universe, trading_calendar
 
 FUND_DIR = config.DATA_DIR / "fundamentals"
 REPORTS_PATH = FUND_DIR / "kap_reports.parquet"
@@ -122,7 +122,7 @@ def load_report_calendar(ticker: str | None = None, as_of=None) -> pd.DataFrame:
     versions = rep.groupby(["ticker", "year", "term"]).size().rename("n_versions")
     first = rep.groupby(["ticker", "year", "term"]).head(1).drop(columns="_cons")
     first = first.join(versions, on=["ticker", "year", "term"])
-    cal = get_index_history(warmup=True).index
+    cal = trading_calendar()
     first["event_day"] = [event_day(ts, cal) for ts in first["publish_ts"]]
     first["base_day"] = [cal[cal < ed][-1] if ed is not None and (cal < ed).any() else None
                          for ed in first["event_day"]]

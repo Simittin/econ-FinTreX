@@ -453,7 +453,8 @@ def post_disclosure_returns(ticker: str, start=None, end=None, horizons=(1, 5, 2
                 continue
             d = idx[j]
             ret = px.loc[d] / px.loc[b] - 1
-            xr = xu.loc[d] / xu.loc[b] - 1 if d in xu.index and b in xu.index else None
+            # XU100 on Yahoo misses a few real sessions (e.g. 25 Dec): use its last value on or before the day
+            xr = float(xu.asof(d) / xu.asof(b) - 1)
             pr = float((peer_px.loc[d] / peer_px.loc[b] - 1).median()) if peers and d in peer_px.index else None
             row.update({f"ret_{h}d": ret, f"xu100_{h}d": xr, f"peer_{h}d": pr,
                         f"abn_vs_xu100_{h}d": None if xr is None else ret - xr,
