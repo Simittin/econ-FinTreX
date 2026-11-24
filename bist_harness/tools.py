@@ -163,16 +163,19 @@ def _compact_conditions(cond: dict) -> dict:
 
 
 def detect_reversal_events(ticker: str, event: str = "BB_LOWER_TOUCH", start: str | None = None,
-                           end: str | None = None, conditions: dict | None = None) -> dict:
+                           end: str | None = None, conditions: list[str] | None = None) -> dict:
     """Count a technical event family, its 5-day success/failure and 1/3/5/10-day reversal strength,
     for all episodes and under single/combined conditions (RSI low, high volume, Supertrend, Ichimoku, regime)."""
-    from .events import EVENT_FAMILIES, reversal_event_report
+    from .events import DEFAULT_CONDITIONS, EVENT_FAMILIES, condition_query, reversal_event_report
 
     def body(w):
         if event not in EVENT_FAMILIES:
             raise ValueError(f"unknown event '{event}'. Allowed: {sorted(EVENT_FAMILIES)}")
         s, e = _dates(start, end, w)
-        rep = reversal_event_report(ticker, event, s, e, conditions)
+        conds = None
+        if conditions:
+            conds = {"ALL": None, **{c.strip().upper(): condition_query(c) for c in conditions}}
+        rep = reversal_event_report(ticker, event, s, e, conds or DEFAULT_CONDITIONS)
         rep["conditions"] = _compact_conditions(rep["conditions"])
         rep["expected_direction"] = {1: "UP", -1: "DOWN", 0: "NONE"}[EVENT_FAMILIES[event]]
         return rep
@@ -188,6 +191,9 @@ def find_support_resistance(ticker: str, date: str | None = None, tolerance: flo
         _, d = _dates(config.WARMUP_START, date, w, config.WARMUP_START)
         df = _h(ticker, warmup=True)
         lv = _sr(df[df.index <= d], tolerance=tolerance)
+        if lv.empty:
+            w.append(f"NO_LEVELS: no zone with >= 2 confirmed pivots before {d.date()} (history too short "
+                     "or price never revisited a pivot area)")
         last = df[df.index <= d]["close"].iloc[-1]
         return {"ticker": ticker.upper(), "date": df[df.index <= d].index[-1], "last_close": last,
                 "levels": lv.head(top_n)}
@@ -212,15 +218,18 @@ def test_weekday_pattern(ticker: str, pattern: str, in_sample_start: str | None 
                          in_sample_end: str | None = None, out_sample_start: str | None = None,
                          out_sample_end: str | None = None, n_patterns_tested: int = 1) -> dict:
     """Weekday / multi-day pattern test: occurrences, conditional vs unconditional returns, binomial and
-    t-test p-values, cost-adjusted mean, separately in-sample and out-of-sample, plus a stability verdict."""
+    t-test p-values, cost-adjusted mean, separately in-sample and out-of-sample, plus a stability verdict.
+    If only the out-of-sample start is given, the in-sample period ends the day before it."""
     from .patterns import test_weekday_pattern as _t
 
     def body(w):
-        s, e = _dates(in_sample_start, in_sample_end, w)
-        oos = None
+        oos, is_end = None, in_sample_end
         if out_sample_start:
             os_, oe = _dates(out_sample_start, out_sample_end, w)
             oos = (os_, oe)
+            if is_end is None:
+                is_end = os_ - pd.Timedelta(days=1)
+        s, e = _dates(in_sample_start, is_end, w)
         res = _t(ticker, pattern, (s, e), oos, n_patterns_tested)
         for p in res["periods"].values():
             p["weekday_table"] = [{k: r[k] for k in ("day", "n", "mean", "positive_share", "bonferroni_p")}
@@ -231,6 +240,21 @@ def test_weekday_pattern(ticker: str, pattern: str, in_sample_start: str | None 
 
 
 # ----------------------------------------------------------------------------- fundamentals
+_NOT_METRICS = {"ticker", "sector_type", "company_type", "period", "year", "term", "period_end", "publish_ts",
+                "event_day", "base_day", "published_after_close", "is_late", "n_versions", "kap_url",
+                "consolidation", "growth_basis", "warnings"}
+
+
+def _check_metrics(metrics, df: pd.DataFrame) -> None:
+    """Unknown metric names are an error listing what exists (never silently dropped)."""
+    if not metrics:
+        return
+    available = [c for c in df.columns if c not in _NOT_METRICS]
+    unknown = [m for m in metrics if m not in available]
+    if unknown:
+        raise ValueError(f"unknown metric(s) {unknown} for this company. Available: {available}")
+
+
 def get_fundamental_metrics(ticker: str, start: str | None = None, end: str | None = None,
                             metrics: list[str] | None = None) -> dict:
     """Point-in-time quarterly metrics from ORIGINAL KAP filings published in [start, end], with the
@@ -245,12 +269,14 @@ def get_fundamental_metrics(ticker: str, start: str | None = None, end: str | No
             return {"ticker": ticker.upper(), "status": meta.get("status", "NO_DATA"),
                     "reason": meta.get("reason", f"no report published in {s.date()}..{e.date()}"), "quarters": []}
         stype = df["sector_type"].iloc[-1]
+        _check_metrics(metrics, df)
         cols = metrics or (DEFAULT_CHANGE_METRICS[stype] + (["ebitda_ttm", "net_debt", "net_profit_q"]
                                                             if stype == "INDUSTRIAL" else ["net_profit_q"]))
-        base = ["period", "period_end", "publish_ts", "event_day", "published_after_close"]
+        base = ["period", "period_end", "publish_ts", "event_day", "published_after_close", "growth_basis"]
         q = df[base + [c for c in cols if c in df.columns]]
         flags = [f"{r.period}: {r.warnings}" for r in df.itertuples() if r.warnings]
-        return {"ticker": ticker.upper(), "status": "OK", "sector_type": stype, "source": meta.get("source"),
+        return {"ticker": ticker.upper(), "status": "OK", "sector_type": stype,
+                "company_type": df["company_type"].iloc[-1], "source": meta.get("source"),
                 "units": "TL in the purchasing power of each report (TMS 29); ratios are unit-free",
                 "quarters": q, "warnings": [f"DATA_NOTE {f}" for f in flags][:6]}
     return _wrap("get_fundamental_metrics", {"ticker": ticker, "start": start, "end": end, "metrics": metrics}, body)
@@ -271,6 +297,7 @@ def calculate_fundamental_change(ticker: str, start: str | None = None, end: str
         full = _g(ticker)
         if full.empty:
             return {"ticker": ticker.upper(), "status": "NO_DATA", "quarters": []}
+        _check_metrics(metrics, full)
         # default: the two metrics of the improving-quarter rule (e.g. EBITDA margin and Net Debt/EBITDA)
         rule = IMPROVEMENT_RULES[full["sector_type"].iloc[-1]]
         mets = metrics or [rule["profit"][0], rule["risk"][0]]
@@ -278,7 +305,9 @@ def calculate_fundamental_change(ticker: str, start: str | None = None, end: str
         if ch.empty:
             return {"ticker": ticker.upper(), "status": "NO_DATA", "quarters": []}
         out = {"ticker": ticker.upper(), "status": "OK", "change_rule": ch.attrs["meta"]["change_rule"],
-               "changes": ch.drop(columns=["base_day", "event_day", "ticker", "sector_type"])}
+               "changes": ch.drop(columns=["base_day", "event_day", "ticker", "sector_type"]),
+               "growth_basis_note": "QUARTER = 3-month figures vs same quarter last year; YEAR_TO_DATE (Q4) = "
+                                    "full year vs full year. Growth changes between different bases are left empty."}
         if include_price_reaction:
             st = fundamental_reaction_study(ticker, s, e, hz)
             q = st.pop("quarters")
@@ -286,6 +315,7 @@ def calculate_fundamental_change(ticker: str, start: str | None = None, end: str
             for h in hz:
                 cols += [f"ret_{h}d", f"abn_vs_xu100_{h}d", f"abn_vs_peers_{h}d", f"complete_{h}d"]
             cols.append(f"end_day_{max(hz)}d")
+            out["company_type"] = st["company_type"]
             out["improvement_rule"] = st["rule"]
             out["peers"] = st["peers"]
             out["quarters"] = q[[c for c in cols if c in q.columns]]
@@ -333,7 +363,8 @@ def get_speech_features(source_id: str | None = None) -> dict:
 
 
 # ----------------------------------------------------------------------------- verification
-def run_backtest(strategy: dict, start: str | None = None, end: str | None = None) -> dict:
+def run_backtest(strategy: dict, start: str | None = None, end: str | None = None,
+                 walk_forward_folds: int = 3) -> dict:
     """Backtest a strategy spec with next-open execution, 4 cost scenarios and XU100 / buy-and-hold
     benchmarks. strategy.type: 'technical_event' | 'sector_catchup' | 'weekday'.
     For 'sector_catchup' the output also has the catch-up study (5/10/20-day hit rate, gap-closed rate,
@@ -343,7 +374,7 @@ def run_backtest(strategy: dict, start: str | None = None, end: str | None = Non
 
     def body(w):
         s, e = _dates(start, end, w)
-        res = backtest_strategy(strategy, s, e)
+        res = backtest_strategy(strategy, s, e, int(walk_forward_folds or 0))
         trades = res.pop("trades")
         done = trades[trades["complete"]] if len(trades) else trades
         res["trades_sample"] = (done[["ticker", "signal_date", "entry_date", "exit_date", "gross_return"]].tail(10)
@@ -354,7 +385,8 @@ def run_backtest(strategy: dict, start: str | None = None, end: str | None = Non
             study.pop("events")
             res["catchup_study"] = study
         return res
-    return _wrap("run_backtest", {"strategy": strategy, "start": start, "end": end}, body)
+    return _wrap("run_backtest", {"strategy": strategy, "start": start, "end": end,
+                                  "walk_forward_folds": walk_forward_folds}, body)
 
 
 def check_data_quality(tickers: list[str] | None = None, start: str | None = None, end: str | None = None,
@@ -376,5 +408,47 @@ def build_evidence_bundle(analysis_id: str) -> dict:
         raise RuntimeError("evidence bundles are built by the harness session (bist_harness.harness)")
     return _wrap("build_evidence_bundle", {"analysis_id": analysis_id}, body)
 
+
+# ----------------------------------------------------------------------------- tool descriptions
+def _describe() -> None:
+    """Append the allowed values to the tool descriptions the model sees, generated from the code's own
+    constants so that the descriptions can never drift from what the tools accept."""
+    from .events import BASIC_CONDITIONS, EVENT_FAMILIES
+    from .patterns import PRESETS
+    from .sector import build_sector_peer_groups
+    from .strategies import STRATEGY_TYPES
+
+    dates = f"Dates are YYYY-MM-DD; nothing after {config.AS_OF} is used (later dates are clamped and reported)."
+    sectors = f"sector: a group {sorted(build_sector_peer_groups())}, a sector label (e.g. 'Banking', 'Çimento') " \
+              "or a member ticker; or give `tickers` explicitly."
+    events = f"event: one of {sorted(EVENT_FAMILIES)}."
+    conds = f"conditions: names from {BASIC_CONDITIONS}, combined with '&' (e.g. 'RSI_LOCAL_LOW & VOLUME_HIGH')."
+    patterns = ("pattern: weekday form 'MON-,TUE-,WED- => THU+,FRI+' (all condition days before all outcome days, "
+                "same week), up/down sequence 'DDD => UU', or a preset " + str(sorted(PRESETS)) + ".")
+    specs = "; ".join(f"{k}: required {v['required']}, optional {v['optional']}" for k, v in STRATEGY_TYPES.items())
+    extra = {
+        "get_stock_history": dates,
+        "get_index_history": dates + " index: 'XU100' (only benchmark in the snapshot).",
+        "calculate_indicators": dates,
+        "detect_reversal_events": f"{events} {conds} Default: all standard conditions. {dates}",
+        "find_support_resistance": dates,
+        "rank_sector_relative_strength": f"{sectors} windows: trading-day lengths, default [5, 10, 20, 60]. {dates}",
+        "test_weekday_pattern": f"{patterns} n_patterns_tested: how many patterns you tried (Bonferroni). {dates}",
+        "get_fundamental_metrics": "metrics: optional column names; an unknown name returns the available list. "
+                                   + dates,
+        "calculate_fundamental_change": "metrics: optional; default = the two metrics of the company's "
+                                        "improving-quarter rule. " + dates,
+        "get_macro_context": "ticker: optional, adds the FX-vs-stock relationship; fx: 'usdtry' or 'eurtry'. " + dates,
+        "run_backtest": f"strategy = {{'type': ..., ...}}; {specs}. For technical_event: {events} condition: one "
+                        f"name or names joined with '&' from {BASIC_CONDITIONS}. weekday uses the weekday pattern "
+                        "form. walk_forward_folds: same rule on N consecutive periods (0 = off). " + dates,
+        "check_data_quality": "Run it on every analysis bundle before concluding. " + dates,
+    }
+    for name, text in extra.items():
+        fn = globals()[name]
+        fn.__doc__ = (fn.__doc__ or "").rstrip() + "\n" + text
+
+
+_describe()
 
 REGISTRY = {name: globals()[name] for name in TOOL_NAMES}

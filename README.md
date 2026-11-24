@@ -26,7 +26,7 @@ Seçilmiş 30 BIST 100 hissesi için **eğitim amaçlı** bir finansal araştır
 | 5 | İnce ayar verisi (soru → araç çağrısı → araç çıktısı → açıklama), QLoRA, Ollama ile yerel çalıştırma | ⏳ |
 | 6 | Harness deneyleri A–E, temel model ile ince ayarlı modelin karşılaştırması, raporlar, demo | ⏳ |
 
-Otomatik testler: **46 test, hepsi geçiyor** (`python -m pytest -q`).
+Otomatik testler: **70 test** (`python -m pytest -q`).
 
 ---
 
@@ -38,7 +38,7 @@ Python **3.14** ile test edildi (Windows). Repoda veri anlık görüntüleri (sn
 python -m venv .venv
 .\.venv\Scripts\activate
 pip install -r requirements.txt
-python -m pytest -q            # 46 test
+python -m pytest -q            # 70 test
 python mcp_server.py           # MCP sunucusu (stdio)
 ```
 
@@ -87,7 +87,7 @@ bist_harness/
   indicators.py    SMA, EMA, KAMA, RSI, MACD, Bollinger, ATR, Supertrend, Ichimoku (pandas ile elle yazıldı)
   events.py        19 teknik olay türü, piyasa durumu etiketleri, ileri getiri, koşul karşılaştırması
   sr.py            Doğrulanmış pivotlardan destek/direnç seviyeleri ve dokunuşlar
-  sector.py        Sektör göreli gücü, geride kalma, tarihsel yetişme çalışması (Türkçe sektör adı tanır)
+  sector.py        Sektör göreli gücü, geride kalma, tarihsel yetişme çalışması (grup adı, doküman sektör etiketi veya hisse koduyla)
   patterns.py      Hafta günü ve çok günlü örüntüler, örneklem içi/dışı, istatistiksel testler
   backtest.py      Olay tabanlı backtest, performans metrikleri
   strategies.py    Strateji tanımı (dict) → sinyaller → backtest
@@ -97,7 +97,7 @@ bist_harness/
   quality.py       Veri kalitesi ve risk kapısı
   tools.py         15 MCP aracı (JSON giriş/çıkış)
 config/
-  universe.csv            30 ana hisse (role=core) ve 68 emsal hisse (role=peer), 19 sektör grubu
+  universe.csv            30 ana hisse (role=core) ve 68 emsal hisse (role=peer), 19 sektör grubu; ana hisselerde doküman sektörü ve Türkçesi
   corporate_actions.csv   Yahoo'nun düzeltmediği sermaye artırımları (oranlar KAP'tan)
 data/
   raw/                    99 Parquet dosyası: hisse fiyatları ve XU100 (02.01.2023 – 10.09.2026, önbellek)
@@ -106,7 +106,7 @@ data/
 scripts/
   fetch_kap_financial_reports.py   Eksik hisselerin KAP raporlarını çekmek için (TRALT/TRMET/TRENJ böyle eklendi)
 mcp_server.py             MCP sunucusu (mcp 2.x, stdio)
-tests/                    46 test: look-ahead, formüller, temel veri, makro, kalite kapısı, MCP
+tests/                    70 test: look-ahead, formüller, temel veri, makro, kalite kapısı, MCP, ekip kararları (test_package2)
 ```
 
 ---
@@ -131,7 +131,7 @@ tests/                    46 test: look-ahead, formüller, temel veri, makro, ka
 
 | Katman | Kaynak | Repoda | Yenileme |
 |---|---|---|---|
-| Fiyat, XU100 | Yahoo Finance (yfinance) | `data/raw/*.parquet` | Dosyayı silip aracı çağırmak yeterli (internet gerekir) |
+| Fiyat, XU100 | Yahoo Finance (yfinance) | `data/raw/*.parquet` | Sistem internetsiz çalışır: yerelde dosyası olmayan hisse "bilinmeyen hisse" sayılır, indirilmez. İndirmek için `BIST_ALLOW_DOWNLOAD=1` ortam değişkeniyle dosyayı silip aracı çağır |
 | Temel veriler | **KAP**: orijinal XBRL rakamları ve yayın zamanı | `data/fundamentals/*.parquet` (türetilmiş) | `kap.build_kap_index("<kapdata klasörü>")`. Ham KAP verisi (~2,5 GB JSONL) **repoda değil**, proje sahibinde |
 | Makro | EVDS (`evds3.tcmb.gov.tr/igmevdsms-dis/`), TCMB 1 hafta repo sayfası, FRED | `data/macro/*.parquet` | `macro.fetch_macro_snapshot()`; `.env` içinde `EVDS_API_KEY` gerekir |
 | Sermaye artırımı düzeltmeleri | KAP bildirimleri | `config/corporate_actions.csv` | Elle; yeni bir sıçrama bulunursa KAP oranıyla eklenir |
@@ -162,7 +162,7 @@ tests/                    46 test: look-ahead, formüller, temel veri, makro, ka
 | `get_macro_context` | Kur, TÜFE, politika faizi, Fed; `ticker` verilirse **kur ile hisse ilişkisi** | 5 |
 | `get_news_events` | ⏳ Şimdilik `NOT_AVAILABLE` | — |
 | `get_speech_features` | ⏳ Şimdilik `NOT_AVAILABLE` | — |
-| `run_backtest` | 4 maliyet senaryosu, Sharpe, maksimum düşüş, kazanma oranı, XU100 farkı; `sector_catchup` için **isabet oranı, açığın kapanma oranı, yanlış pozitifler** | 1 |
+| `run_backtest` | 4 maliyet senaryosu, Sharpe (politika faizine göre), maksimum düşüş, kazanma oranı, XU100 ve **politika faizi** farkı, **reel (TÜFE) getiri**, **walk-forward dilimleri**; `sector_catchup` için **isabet oranı, açığın kapanma oranı, yanlış pozitifler** | 1 |
 | `check_data_quality` | PASS / PASS_WITH_WARNINGS / INVESTIGATE / ANALYSIS_UNSAFE / HARD_BLOCK | hepsi |
 | `build_evidence_bundle` | ⏳ Harness'a bağlanacak | hepsi |
 
@@ -172,6 +172,10 @@ tests/                    46 test: look-ahead, formüller, temel veri, makro, ka
 - `{"type": "weekday", "ticker": "THYAO", "pattern": "MON-,TUE-,WED- => THU+,FRI+"}`
 
 Örüntü sözdizimi: `"MON-,TUE-,WED- => THU+,FRI+"` (hafta günü), `"DDD => UU"` (ardışık gün) veya hazır adlar (`THREE_DOWN_TWO_UP`, `POST_LARGE_DOWN`, …).
+
+Koşullar (`detect_reversal_events(conditions=[...])` ve strateji `condition`) **yalnızca adla** verilir: `RSI_LOCAL_LOW`, `VOLUME_HIGH`, `KAMA_FLAT`, `SUPERTREND_BEARISH`, `BELOW_CLOUD`, `XU100_UP`, `XU100_DOWN`, `HIGH_VOL`, `LOW_VOL`; `&` ile birleştirilebilir. Serbest sorgu metni reddedilir (model keyfi ifade çalıştıramaz).
+
+**Araç açıklamaları** (`tools._describe`) izin verilen değerleri (olay adları, koşullar, desenler, strateji alanları, sektör grupları) koddaki sabitlerden üretir; elle güncellenmez. Toplam ~1.600 token. Bilinmeyen metrik, olay, koşul, strateji tipi veya eksik alan, izin verilen listeyi içeren bir hata döndürür.
 
 ---
 
@@ -193,9 +197,15 @@ tests/                    46 test: look-ahead, formüller, temel veri, makro, ka
 | Yetişme başarısı | Sonraki 5/10/20 günde diğer emsallerin medyanını geçmek; "gap closed" = fark tamamen kapandı |
 | Olay sayımı | Epizod: önceki 5 işlem gününde aynı olay yoksa yeni epizod. Gün ve epizod sayısı birlikte raporlanır |
 | Dönüş başarısı | 5 işlem günü sonra fiyatın beklenen yönde olması |
-| Hafta günü testi | Binom testi ve Welch t-testi, Bonferroni düzeltmesi; sonuç günleri dönem sınırını aşamaz |
-| Backtest | Sinyal t kapanışında → giriş t+1 açılışında → çıkış t+hold kapanışında; aynı hissede aynı anda tek pozisyon |
+| Sektör adı | `config/universe.csv`'deki grup adı (`Bankacilik`), doküman sektör etiketi (`sector`: `Banking`, `Retail Trade`), Türkçesi (`sector_tr`: `Çimento`, `Havayolu`) veya üye hisse kodu (`AKBNK`) kabul edilir; birden fazla gruba uyan ad (`Kimya`) hata verir ve seçenekleri listeler |
+| Eksik bar | Sektör sıralamasında pencere başında veya sonunda kapanışı olmayan hisse (ör. OTKAR 19.08.2024) o pencereden çıkarılır, `MISSING_BAR` uyarısı verilir |
+| Hafta günü testi | Binom testi ve Welch t-testi, Bonferroni düzeltmesi; sonuç günleri dönem sınırını aşamaz. Koşul günlerinin hepsi sonuç günlerinden önce olmalı (`WED- => TUE+` reddedilir, yoksa backtest geleceği kullanır) |
+| Örneklem içi/dışı | İki dönem tek bir gün bile paylaşamaz. Sadece örneklem dışı başlangıcı verilirse örneklem içi bir gün öncesinde biter |
+| Backtest | Sinyal t kapanışında → giriş t+1 açılışında → çıkış t+hold kapanışında; aynı hissede aynı anda tek pozisyon. Günlük getiriler BIST işlem takvimiyle hesaplanır (XU100'de eksik 25 Aralık seansları dahil) |
 | Maliyet (yön başına) | zero %0 · optimistic %0,05+%0,05 · **base %0,10 + %0,05 kayma** · pessimistic %0,20+%0,10 |
+| Risksiz faiz ve reel getiri | Sharpe = politika faizinin (TCMB 1 hafta repo, yürürlük tarihine göre) üzerindeki getiri / oynaklık. Her sonuçta `excess_vs_policy_rate` (parayı faizde tutmaya göre) ve `real_return` (TÜFE'ye göre). Enflasyon: dönem sonunda **yayımlanmış** son TÜFE / dönem başında yayımlanmış son TÜFE. Stratejinin pozisyonsuz günleri 0 kazanır (nakit faize konmaz) |
+| Walk-forward | `run_backtest(walk_forward_folds=3)`: aynı kural ardışık, çakışmayan 3 dönemde. Kural hiçbir dönemde ayarlanmadığı için her dilim örneklem dışıdır; ölçülen şey istikrar. Dilim başına 20 işlem gününden az varsa atlanır (`SKIPPED`). Sinyaller bir kez üretilir (geçmişe dayalı oldukları için dilim dilim üretmekle aynı) |
+| İleri getiri penceresi | Olay, yetişme ve bilanço tepkisi analizlerinde pencere `end`'de kapanır; `end` sonrasındaki fiyat hiç kullanılmaz, aşan pencere "tamamlanmamış" sayılır (ekip kararı 24.11.2026). Backtest ile aynı kural |
 
 ### Temel veri
 | Kavram | Tanım |
@@ -205,7 +215,8 @@ tests/                    46 test: look-ahead, formüller, temel veri, makro, ka
 | FAVÖK | Brüt kâr − genel yönetim − pazarlama − Ar-Ge + amortisman |
 | Son 12 ay (TTM) | Cari YTD + k × önceki yıl yıllık − önceki yılın aynı dönem YTD'si. k = TMS 29 katsayısı, raporların kendisinden çıkarılıyor |
 | Yıllık büyüme | Aynı rapordaki önceki dönem karşılaştırmasına göre (aynı satın alma gücü, yani reel) |
-| Şirket türü | Mevduat kalemi varsa BANK, teknik bölüm dengesi varsa INSURANCE, yoksa INDUSTRIAL. Bankaya sanayi oranı uygulanmaz |
+| Şirket türü | Mevduat kalemi varsa BANK, teknik bölüm dengesi varsa INSURANCE, yoksa INDUSTRIAL. Bankaya sanayi oranı uygulanmaz. Holding, GYO ve aracı kurum (`config.NON_STANDARD_COMPANY_TYPES`, universe.csv'deki sektörden) `company_type` = HOLDING / REIT / BROKER alır: oranlar gösterilir, iyileşen çeyrek etiketi gerekçesiyle UNDETERMINED olur (ekip kararı 24.11.2026) |
+| Metrik değişimi | Oran ve büyüme oranları: fark (%10 → %20 = +10 puan). TL tutarları: yüzde değişim, sadece pozitif tabanda; TMS 29 altında her rapor kendi satın alma gücünde olduğundan reel değildir, reel büyüme için `*_growth_yoy` kullanılır |
 | İyileşen çeyrek | **Sanayi:** FAVÖK marjı yıllık ↑ ve Net Borç/FAVÖK çeyreklik ↓ (±0,05 tolerans). **Banka:** ROE yıllık ↑ ve beklenen zarar karşılığı/krediler çeyreklik ↑ değil (±0,1 puan tolerans). **Sigorta:** teknik marj yıllık ↑ ve ROE çeyreklik ↓ değil. Veri eksikse veya son 12 ay FAVÖK'ü ≤ 0 ise UNDETERMINED |
 
 ### Kalite kapısı ([quality.py](bist_harness/quality.py))
@@ -223,6 +234,8 @@ Eşikler `quality.THRESHOLDS`, seviyeler `quality.SEVERITY` içinde.
 ## 8. Bilinen sınırlamalar
 
 - **Çeyreklik FAVÖK marjı (Ç2–Ç4):** Fintables'tan 0,1–1 puan sapabilir. KAP'ta amortisman sadece kümülatif veriliyor, TMS 29 döneminde çeyreklik değer farklı birimdeki iki raporun farkından türetiliyor.
+- **Konsolide olmayan rapor önce yayımlanabiliyor:** Bazı bankalarda konsolide olmayan rapor konsolideden 19 güne kadar önce çıkıyor (ALBRK, VAKBN). Olay günü bilerek konsolide raporun yayınına göre alınıyor: konsolide olmayan raporun tarihiyle konsolide rakamları eşleştirmek, o gün henüz bilinmeyen rakamları kullanmak olurdu. Bedeli: fiyat tepkisinin bir kısmı ölçüm penceresinden önce gerçekleşmiş olabilir.
+- **Ç4 büyüme oranları yıllıktır:** Ç4 raporlarında 3 aylık sütun yok, bu yüzden Ç4 satırındaki `*_growth_yoy` tüm yıl / önceki tüm yıl (`growth_basis = YEAR_TO_DATE`); diğer çeyrekler çeyrek / geçen yılın aynı çeyreği (`QUARTER`). Farklı tanımlı satırlar arasında değişim hesaplanmaz.
 - **TÜFE yayın tarihleri:** "Ertesi ayın 3'ü" kuralıyla yaklaşık olarak belirleniyor.
 - **Piyasa değeri bazlı oranlar (F/K, PD/DD):** Bedelsiz artırım olan şirketlerde yanıltıcı olabilir, ikincil metrik olarak kullanılmalı.
 - **Örneklem büyüklüğü:** 2,7 yıllık veri, bazı koşullu analizlerde küçük örneklem demek. Araçlar bunu uyarı olarak raporluyor.
@@ -235,13 +248,14 @@ Eşikler `quality.THRESHOLDS`, seviyeler `quality.SEVERITY` içinde.
 - **Dosya kodlaması:** Python dosyaları UTF-8 (BOM'suz). Windows PowerShell 5.1'de `Get-Content`/`Set-Content` ile dosya düzenleme Türkçe karakterleri bozar. Bu projede bir kez `fundamentals.py`'deki "Cari Dönem" etiketleri bozuldu ve tüm metrikler boş geldi. Düzenlemeyi editörde ya da Python ile yap.
 - **MCP:** `mcp` 2.x kullanılıyor. `FastMCP` değil `from mcp.server.mcpserver import MCPServer`; araç şeması `tool.input_schema`.
 - **Önbellek:** `fundamentals.get_fundamental_metrics` sonuçları süreç içinde önbelleğe alınıyor. KAP indeksini yeniden kurarsan süreci yeniden başlat.
-- **Sabitler:** Hisse evreni ve sektör grupları `config/universe.csv`'de. Yeni emsal eklemek için satır ekle; fiyatı ilk çağrıda iner, temel veri için KAP indeksinin de yeniden kurulması gerekir.
-- **Testler:** Ağ gerektirmez. Bilinmeyen hisse testi Yahoo'ya bir istek atar ve "veri yok" cevabını kullanır.
+- **Sabitler:** Hisse evreni ve sektör grupları `config/universe.csv`'de. Yeni emsal eklemek için satır ekle ve fiyatını `BIST_ALLOW_DOWNLOAD=1` ile bir kez indir; temel veri için KAP indeksinin de yeniden kurulması gerekir.
+- **Testler:** Ağ gerektirmez; bilinmeyen hisse de internete gitmeden reddedilir.
 
 ---
 
 ## 10. Sıradaki işler
 
+0. **Ekip kararları (24.11.2026):** ileri getiri `end`'de kapanır ✅, politika faizi + reel getiri ✅, walk-forward ✅, holding/GYO/aracı kurum UNDETERMINED ✅ (bkz. 7. bölüm). Kalan: haber kaynağı KAP bildirimleri (önce ham KAP verisinde finansal rapor dışı bildirimler var mı bakılacak).
 1. **Harness ([4b]):**
    - 17 adımlı durum makinesi ve her adımda izinli araç tablosu (doküman 23. bölüm).
    - Kanıt paketi: gözlenen bağlam ve sonucu destekleyen kanıtlar (E1, E2, …); kanıtta olmayan sayı açıklamada geçerse reddedilir.

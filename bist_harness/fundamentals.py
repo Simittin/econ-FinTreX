@@ -71,6 +71,20 @@ def sector_type(x: dict) -> str:
     return "INDUSTRIAL"
 
 
+def company_type_override(ticker: str) -> str | None:
+    """HOLDING / REIT / BROKER when the universe sector map says so (config.NON_STANDARD_COMPANY_TYPES)."""
+    from .data import load_universe
+    uni = load_universe()
+    row = uni[uni["ticker"] == ticker.upper()]
+    if row.empty:
+        return None
+    for col in ("sector", "sector_group"):
+        t = config.NON_STANDARD_COMPANY_TYPES.get(row[col].iloc[0])
+        if t:
+            return t
+    return None
+
+
 def _pick(items: pd.DataFrame, key: str, label: str) -> float | None:
     sub = items[items["period_label"] == label]
     for concept in C[key]:
@@ -154,6 +168,7 @@ def _compute_metrics(ticker: str, as_of=None) -> pd.DataFrame:
         return df
     by_period = {(r["year"], r["term"]): (r, x) for r, x in reps}
     px = get_stock_history(ticker, warmup=True)
+    override = company_type_override(ticker)
     rows = []
     for (year, term), (r, x) in sorted(by_period.items()):
         flags = []
@@ -212,6 +227,10 @@ def _compute_metrics(ticker: str, as_of=None) -> pd.DataFrame:
             rev_yoy = _div(x.get("revenue"), x.get("revenue__prev"))
             rev_yoy = rev_yoy - 1 if rev_yoy is not None else None
             np_yoy = _div(x.get("net_profit_parent"), x.get("net_profit_parent__prev"))
+        # YoY growth compares the 3-month columns when the report has them; Q4 reports usually do not, so
+        # their growth is full year vs full year. Q1 YTD is the quarter itself.
+        has_q = any(x.get(k + "__q") is not None for k in ("revenue", "nii", "gwp"))
+        growth_basis = "QUARTER" if term == 1 or has_q else "YEAR_TO_DATE"
         np_yoy_growth = None
         if np_yoy is not None:
             base = x.get("net_profit_parent__prev_q") if x.get("revenue__q") is not None else x.get("net_profit_parent__prev")
@@ -222,6 +241,9 @@ def _compute_metrics(ticker: str, as_of=None) -> pd.DataFrame:
             flags.append("TTM_EBITDA_UNAVAILABLE")
         if stype != "INDUSTRIAL":
             flags.append(f"{stype}: industrial ratios (EBITDA, net debt, current ratio) not applicable")
+        if override:
+            flags.append(f"{override}: improving-quarter rule not applicable to this business; "
+                         "ratios shown for information only")
         def yoy_same_report(key):
             cur, prev = (x.get(key + "__q"), x.get(key + "__prev_q")) if x.get(key + "__q") is not None \
                 else (x.get(key), x.get(key + "__prev"))
@@ -244,12 +266,14 @@ def _compute_metrics(ticker: str, as_of=None) -> pd.DataFrame:
         price = float(px["raw_close"].loc[ev_day]) if ev_day is not None and ev_day in px.index else None
         mcap = price * x["issued_capital"] if price and x.get("issued_capital") else None
         row = {
-            "ticker": ticker.upper(), "sector_type": stype, "period": f"{year}/Q{term}", "year": year, "term": term,
+            "ticker": ticker.upper(), "sector_type": stype, "company_type": override or stype,
+            "period": f"{year}/Q{term}", "year": year, "term": term,
             "period_end": r["period_end"].date(), "publish_ts": r["publish_ts"],
             "event_day": ev_day.date() if ev_day is not None else None,
             "base_day": r["base_day"].date() if r["base_day"] is not None else None,
             "published_after_close": bool(r["published_after_close"]), "is_late": r["is_late"],
             "n_versions": int(r["n_versions"]), "kap_url": r["url"], "consolidation": r["consolidation"],
+            "growth_basis": growth_basis,
             "revenue_q": q["revenue"], "revenue_ttm": rev_ttm, "revenue_growth_yoy": rev_yoy,
             "gross_margin_q": _div(q["gross_profit"], q["revenue"]),
             "ebitda_q": ebitda_q, "ebitda_margin_q": _div(ebitda_q, q["revenue"]),
@@ -287,9 +311,12 @@ def _compute_metrics(ticker: str, as_of=None) -> pd.DataFrame:
     return df.reset_index(drop=True)
 
 
-RATIO_METRICS = {"ebitda_margin_q", "gross_margin_q", "net_margin_q", "net_debt_to_ebitda_ttm", "debt_to_equity",
-                 "roe_ttm", "roa_ttm", "current_ratio", "quick_ratio", "revenue_growth_yoy", "pe_ttm", "pb",
-                 "ev_ebitda_ttm", "loan_to_deposit", "ecl_to_loans", "technical_margin_q", "equity_to_assets"}
+# TL amounts: their change is a percentage. Every other metric is a ratio or a growth rate, whose change is
+# a plain difference (a growth rate going from 10% to 20% is +10 points, not "+100%").
+LEVEL_METRICS = {"revenue_q", "revenue_ttm", "ebitda_q", "ebitda_ttm", "net_profit_q", "net_profit_ttm",
+                 "net_debt", "ocf_ytd", "capex_ytd", "fcf_ytd", "event_day_price", "market_cap",
+                 "net_interest_income_q", "net_fee_income_q", "loans", "deposits",
+                 "gross_written_premiums_q", "earned_premiums_q", "technical_balance_q"}
 DEFAULT_CHANGE_METRICS = {
     "INDUSTRIAL": ["revenue_growth_yoy", "ebitda_margin_q", "net_margin_q", "net_debt_to_ebitda_ttm",
                    "roe_ttm", "current_ratio", "debt_to_equity"],
@@ -305,7 +332,7 @@ def calculate_fundamental_change(ticker: str, start=None, end=None, metrics=None
         return full
     metrics = metrics or DEFAULT_CHANGE_METRICS[full["sector_type"].iloc[-1]]
     full = full.sort_values(["year", "term"]).reset_index(drop=True)
-    out = full[["ticker", "sector_type", "period", "publish_ts", "event_day", "base_day"]].copy()
+    out = full[["ticker", "sector_type", "period", "growth_basis", "publish_ts", "event_day", "base_day"]].copy()
     key = {(y, t): i for i, (y, t) in enumerate(zip(full["year"], full["term"]))}
     for m in metrics:
         out[m] = full[m]
@@ -313,14 +340,17 @@ def calculate_fundamental_change(ticker: str, start=None, end=None, metrics=None
         for y, t in zip(full["year"], full["term"]):
             prev_q = key.get((y, t - 1) if t > 1 else (y - 1, 4))
             prev_y = key.get((y - 1, t))
-            cur = full.at[key[(y, t)], m]
+            i = key[(y, t)]
+            cur = full.at[i, m]
             def chg(j):
                 if j is None or cur is None or pd.isna(cur) or pd.isna(full.at[j, m]):
                     return None
+                if m.endswith("_growth_yoy") and full.at[j, "growth_basis"] != full.at[i, "growth_basis"]:
+                    return None     # quarterly growth vs full-year growth: not comparable
                 base = full.at[j, m]
-                if m in RATIO_METRICS:
+                if m not in LEVEL_METRICS:
                     return cur - base
-                return cur / base - 1 if base else None
+                return cur / base - 1 if base and base > 0 else None
             qoq.append(chg(prev_q))
             yoy.append(chg(prev_y))
         out[f"{m}_qoq_change"] = qoq
@@ -328,8 +358,10 @@ def calculate_fundamental_change(ticker: str, start=None, end=None, metrics=None
     if start or end:
         s, e = pd.Timestamp(start or "1900-01-01"), pd.Timestamp(end or config.AS_OF)
         out = out[(out["publish_ts"] >= s) & (out["publish_ts"] < e + pd.Timedelta(days=1))]
-    out.attrs["meta"] = {**full.attrs.get("meta", {}), "change_rule": "ratios: difference in ratio units; "
-                         "levels: percentage change. QoQ vs previous fiscal quarter, YoY vs same quarter last year."}
+    out.attrs["meta"] = {**full.attrs.get("meta", {}), "change_rule": "ratios and growth rates: difference; "
+                         "TL levels: percentage change (only for a positive base), each report in its own purchasing "
+                         "power under TMS 29, so not inflation-adjusted; for real growth use the *_growth_yoy metrics. "
+                         "QoQ vs previous fiscal quarter, YoY vs same quarter last year."}
     return out.reset_index(drop=True)
 
 
@@ -355,9 +387,14 @@ def classify_quarter_improvement(ticker: str, start=None, end=None) -> pd.DataFr
     if full.empty:
         return full
     stype = full["sector_type"].iloc[-1]
+    ctype = full["company_type"].iloc[-1]
     rule = IMPROVEMENT_RULES[stype]
     metrics = sorted({rule["profit"][0], rule["risk"][0]})
     rule_text = {k: f"{m} {h.upper()} {d}" + (f" (tolerance ±{t})" if t else "") for k, (m, h, d, t) in rule.items()}
+    not_applicable = ctype != stype
+    if not_applicable:
+        rule_text["not_applicable"] = (f"company type {ctype}: the {stype} rule above does not describe this business "
+                                       "(doc section 14), so every quarter is UNDETERMINED; values are informative only")
     ch = calculate_fundamental_change(ticker, metrics=metrics)
     ttm = full.set_index("period")["ebitda_ttm"] if stype == "INDUSTRIAL" else None
     periods = list(full["period"])
@@ -387,7 +424,10 @@ def classify_quarter_improvement(ticker: str, start=None, end=None) -> pd.DataFr
                 if p is not None and (pd.isna(ttm.get(p)) or ttm.get(p) <= 0):
                     verdicts.append(None)
                     reasons.append(f"TTM EBITDA of {p} is not positive: Net Debt/EBITDA not interpretable")
-        if None in verdicts:
+        if not_applicable:
+            out["label"] = "UNDETERMINED"
+            reasons.insert(0, f"company type {ctype}: improving-quarter rule not applicable")
+        elif None in verdicts:
             out["label"] = "UNDETERMINED"
         else:
             out["label"] = "IMPROVING" if all(verdicts) else "NOT_IMPROVING"
@@ -397,7 +437,7 @@ def classify_quarter_improvement(ticker: str, start=None, end=None) -> pd.DataFr
     if start or end:
         s, e = pd.Timestamp(start or "1900-01-01"), pd.Timestamp(end or config.AS_OF)
         df = df[(df["publish_ts"] >= s) & (df["publish_ts"] < e + pd.Timedelta(days=1))]
-    df.attrs["meta"] = {"ticker": ticker.upper(), "sector_type": stype, "rule": rule_text}
+    df.attrs["meta"] = {"ticker": ticker.upper(), "sector_type": stype, "company_type": ctype, "rule": rule_text}
     return df.reset_index(drop=True)
 
 
@@ -412,6 +452,7 @@ def fundamental_reaction_study(ticker: str, start=None, end=None, horizons=(1, 5
     ret = post_disclosure_returns(ticker, start, end, horizons)
     df = cls.merge(ret.drop(columns=["publish_ts", "event_day", "base_day"]), on=["ticker", "period"])
     out = {"ticker": ticker.upper(), "sector_type": cls.attrs["meta"]["sector_type"],
+           "company_type": cls.attrs["meta"]["company_type"],
            "rule": cls.attrs["meta"]["rule"], "peers": ret.attrs["meta"]["peers"],
            "counts": df["label"].value_counts().to_dict(), "groups": {}, "warnings": [],
            "causality_note": "association only; better fundamentals do not imply a price rise"}
@@ -432,7 +473,7 @@ def fundamental_reaction_study(ticker: str, start=None, end=None, horizons=(1, 5
             out["warnings"].append(f"SMALL_GROUP: {label} has only {len(g)} quarter(s)")
     incomplete = [f"{r.period} {h}d" for r in df.itertuples() for h in horizons if not getattr(r, f"complete_{h}d")]
     if incomplete:
-        out["warnings"].append(f"INCOMPLETE_HORIZONS (window ends after {config.AS_OF}): {incomplete}")
+        out["warnings"].append(f"INCOMPLETE_HORIZONS (window ends after the period end): {incomplete}")
     out["quarters"] = df
     return out
 
@@ -440,8 +481,8 @@ def fundamental_reaction_study(ticker: str, start=None, end=None, horizons=(1, 5
 def post_disclosure_returns(ticker: str, start=None, end=None, horizons=(1, 5, 20), peers=None) -> pd.DataFrame:
     """Stock, XU100 and sector-peer returns from the last close before publication.
 
-    r_h = close(event_day + h - 1) / close(base_day) - 1. If event_day + h - 1 is after AS_OF the
-    horizon is INCOMPLETE (NaN) - no post-AS_OF price is ever used.
+    r_h = close(event_day + h - 1) / close(base_day) - 1. If event_day + h - 1 is after the period end
+    (`end`, at most AS_OF) the horizon is INCOMPLETE (NaN): no price after `end` is ever used.
     """
     from .data import get_close_panel, get_index_history, load_universe
 
@@ -452,9 +493,10 @@ def post_disclosure_returns(ticker: str, start=None, end=None, horizons=(1, 5, 2
     if peers is None:
         grp = uni.loc[uni["ticker"] == ticker.upper(), "sector_group"]
         peers = [] if grp.empty else [t for t in uni.loc[uni["sector_group"] == grp.iloc[0], "ticker"] if t != ticker.upper()]
-    px = get_stock_history(ticker, warmup=True)["close"]
-    xu = get_index_history(warmup=True)["close"]
-    peer_px = get_close_panel(peers, warmup=True) if peers else pd.DataFrame(index=px.index)
+    end_ts = min(pd.Timestamp(end or config.AS_OF), pd.Timestamp(config.AS_OF))
+    px = get_stock_history(ticker, warmup=True)["close"].loc[:end_ts]      # windows close at `end`
+    xu = get_index_history(warmup=True)["close"].loc[:end_ts]
+    peer_px = get_close_panel(peers, warmup=True).loc[:end_ts] if peers else pd.DataFrame(index=px.index)
     idx = px.index
     rows = []
     for r in cal.itertuples():

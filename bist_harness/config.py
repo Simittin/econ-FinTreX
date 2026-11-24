@@ -22,6 +22,16 @@ COST_SCENARIOS = {
 }
 BASE_COST = "base"
 
+# Company types whose business the improvement rules (EBITDA margin, Net Debt/EBITDA, bank/insurer
+# ratios) do not describe (project doc section 14). Keyed by a `sector` or `sector_group` value of
+# config/universe.csv; XBRL has no reliable concept that identifies them. Team decision 2026-11-24:
+# metrics are still shown, the improving-quarter label is UNDETERMINED with the reason.
+NON_STANDARD_COMPANY_TYPES = {
+    "Holding_Yatirim": "HOLDING",                  # consolidated statements mix banks, industry, energy...
+    "GYO": "REIT",                                 # value sits in the property portfolio, not in EBITDA
+    "Brokerage / Capital Markets": "BROKER",       # borrowing finances client trading (it is the business)
+}
+
 TRADING_DAYS_PER_YEAR = 252
 FORWARD_HORIZONS = (1, 3, 5, 10)
 MIN_EVENTS_WARNING = 10         # fewer events than this -> small-sample warning

@@ -89,3 +89,36 @@ def test_bank_uses_bank_metrics():
     a = get_fundamental_metrics("AKBNK")
     assert (a["sector_type"] == "BANK").all()
     assert a["ebitda_margin_q"].isna().all() and a["loan_to_deposit"].notna().any()
+
+
+@needs_kap
+def test_growth_rate_changes_are_differences_not_percentages():
+    from bist_harness.fundamentals import calculate_fundamental_change, get_fundamental_metrics
+    c = calculate_fundamental_change("AKBNK", metrics=["nii_growth_yoy"]).set_index("period")
+    m = get_fundamental_metrics("AKBNK").set_index("period")["nii_growth_yoy"]
+    assert c.at["2025/Q3", "nii_growth_yoy_qoq_change"] == pytest.approx(m["2025/Q3"] - m["2025/Q2"])
+    assert abs(c["nii_growth_yoy_qoq_change"].dropna()).max() < 5      # was +1026% before the fix
+
+
+@needs_kap
+def test_holding_reit_broker_labels_are_undetermined():
+    from bist_harness.fundamentals import classify_quarter_improvement, get_fundamental_metrics
+    for ticker, ctype in (("KCHOL", "HOLDING"), ("EKGYO", "REIT"), ("ISMEN", "BROKER")):
+        c = classify_quarter_improvement(ticker)
+        assert c.attrs["meta"]["company_type"] == ctype
+        assert (c["label"] == "UNDETERMINED").all()
+        assert c["reason"].str.startswith(f"company type {ctype}").all()
+        assert get_fundamental_metrics(ticker)["roe_ttm"].notna().any()   # metrics are still reported
+    assert (get_fundamental_metrics("TUPRS")["company_type"] == "INDUSTRIAL").all()
+    assert (classify_quarter_improvement("AKBNK")["label"] == "IMPROVING").any()
+
+
+@needs_kap
+def test_q4_growth_is_full_year_and_not_compared_with_quarters():
+    from bist_harness.fundamentals import calculate_fundamental_change, get_fundamental_metrics
+    m = get_fundamental_metrics("AKBNK").set_index("period")
+    assert m.at["2025/Q4", "growth_basis"] == "YEAR_TO_DATE" and m.at["2025/Q3", "growth_basis"] == "QUARTER"
+    c = calculate_fundamental_change("AKBNK", metrics=["nii_growth_yoy"]).set_index("period")
+    assert pd.isna(c.at["2025/Q4", "nii_growth_yoy_qoq_change"])      # Q3 quarter vs Q4 full year
+    assert pd.isna(c.at["2026/Q1", "nii_growth_yoy_qoq_change"])      # Q4 full year vs Q1 quarter
+    assert pd.notna(c.at["2025/Q4", "nii_growth_yoy_yoy_change"])     # Q4 vs Q4: same basis

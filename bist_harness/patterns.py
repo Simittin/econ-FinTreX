@@ -30,16 +30,38 @@ PRESETS = {
 }
 
 
+def _weekday_tokens(side: str, pattern: str) -> list[tuple[int, int]]:
+    out = []
+    for tok in side.replace(" ", "").split(","):
+        if len(tok) != 4 or tok[:3] not in DAYS or tok[3] not in "+-":
+            raise ValueError(f"bad weekday token '{tok}' in pattern '{pattern}' (use e.g. MON-, FRI+)")
+        out.append((DAYS[tok[:3]], 1 if tok[3] == "+" else -1))
+    return out
+
+
+def _signs(side: str, pattern: str) -> list[int]:
+    s = side.replace(" ", "")
+    if not s or set(s) - {"U", "D"}:
+        raise ValueError(f"bad up/down sequence '{side}' in pattern '{pattern}' (use U and D, e.g. DDD => UU)")
+    return [1 if ch == "U" else -1 for ch in s]
+
+
 def _parse(pattern: str):
+    """Validated pattern. Weekday patterns must put every condition day BEFORE every outcome day of the
+    same week: otherwise a test (and a backtest signal) would condition on days that have not happened yet."""
     pattern = PRESETS.get(pattern.strip().upper(), pattern)
+    if pattern.count("=>") != 1:
+        raise ValueError(f"pattern '{pattern}' needs exactly one '=>' (condition => outcome)")
     cond, outc = [p.strip().upper() for p in pattern.split("=>")]
     if cond.startswith("LARGE_DOWN"):
-        return "large_down", cond, outc, pattern
-    if any(d in cond for d in DAYS):
-        parse = lambda s: [(DAYS[tok[:3]], 1 if tok[3] == "+" else -1) for tok in s.replace(" ", "").split(",")]
-        return "weekday", parse(cond), parse(outc), pattern
-    sign = lambda s: [1 if ch == "U" else -1 for ch in s.replace(" ", "")]
-    return "sequence", sign(cond), sign(outc), pattern
+        return "large_down", cond, _signs(outc, pattern), pattern
+    if any(d in cond for d in DAYS) or any(d in outc for d in DAYS):
+        c, o = _weekday_tokens(cond, pattern), _weekday_tokens(outc, pattern)
+        if max(d for d, _ in c) >= min(d for d, _ in o):
+            raise ValueError(f"pattern '{pattern}': every condition day must come before every outcome day "
+                             "within the same Monday-Friday week")
+        return "weekday", c, o, pattern
+    return "sequence", _signs(cond, pattern), _signs(outc, pattern), pattern
 
 
 def _match(r: np.ndarray, signs) -> bool:
@@ -139,8 +161,12 @@ def test_weekday_pattern(ticker: str, pattern: str, in_sample=(None, None), out_
     is_end = min(pd.Timestamp(in_sample[1] or config.AS_OF), pd.Timestamp(config.AS_OF))
     periods = {"in_sample": (is_start, is_end)}
     if out_sample:
-        periods["out_of_sample"] = (pd.Timestamp(out_sample[0]),
-                                    min(pd.Timestamp(out_sample[1] or config.AS_OF), pd.Timestamp(config.AS_OF)))
+        os_ = pd.Timestamp(out_sample[0])
+        oe = min(pd.Timestamp(out_sample[1] or config.AS_OF), pd.Timestamp(config.AS_OF))
+        if os_ <= is_end and is_start <= oe:
+            raise ValueError(f"in-sample {is_start.date()}..{is_end.date()} overlaps out-of-sample "
+                             f"{os_.date()}..{oe.date()}: the two periods must not share any day")
+        periods["out_of_sample"] = (os_, oe)
     result = {"ticker": df.attrs["meta"]["ticker"], "pattern": text, "pattern_type": kind,
               "periods": {}, "warnings": [],
               "cost_assumptions_per_side": config.COST_SCENARIOS}

@@ -5,6 +5,8 @@ snapshot, so repeated runs see identical data (reproducibility).
 """
 from __future__ import annotations
 
+import os
+
 import pandas as pd
 
 from . import config
@@ -45,9 +47,15 @@ def _download(symbol: str) -> pd.DataFrame:
 
 
 def _load_raw(symbol: str, refresh: bool = False) -> pd.DataFrame:
+    """Frozen snapshot in data/raw. The final system is offline: a symbol without a local file is an
+    unknown ticker, never a silent download (which would also change the snapshot). Downloading needs
+    refresh=True or the environment variable BIST_ALLOW_DOWNLOAD=1."""
     path = _cache_path(symbol)
     if path.exists() and not refresh:
         return pd.read_parquet(path)
+    if not (refresh or os.environ.get("BIST_ALLOW_DOWNLOAD") == "1"):
+        raise ValueError(f"No local price data for {symbol}: not in the frozen snapshot (data/raw). Known tickers "
+                         "are listed in config/universe.csv")
     df = _download(symbol)
     config.RAW_DIR.mkdir(parents=True, exist_ok=True)
     df.to_parquet(path)

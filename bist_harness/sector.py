@@ -36,18 +36,39 @@ def _norm(s: str) -> str:
     return " ".join(s.translate(_TR).lower().replace("_", " ").replace("/", " ").split())
 
 
+def _group_aliases() -> tuple[dict[str, set[str]], dict[str, str]]:
+    """Names that identify a sector group, all read from config/universe.csv:
+    the group name, the simplified sector labels of its members (project document section 5, e.g.
+    'Banking', 'Retail Trade') and, separately, the member tickers ('AKBNK sektoru')."""
+    uni = load_universe()
+    names: dict[str, set[str]] = {}
+    for r in uni.itertuples():
+        for alias in (r.sector_group, r.sector, getattr(r, "sector_tr", None)):
+            if isinstance(alias, str) and alias.strip():
+                names.setdefault(_norm(alias), set()).add(r.sector_group)
+    by_ticker = {_norm(r.ticker): r.sector_group for r in uni.itertuples()}
+    return names, by_ticker
+
+
 def resolve_group(sector: str | None = None, tickers=None) -> tuple[str, list[str]]:
-    """Explicit tickers win; otherwise match a sector_group name (Turkish-insensitive, partial ok)."""
+    """Explicit tickers win; otherwise match a group name, a document sector label or a member ticker
+    (Turkish-insensitive; partial names ok when they point to a single group)."""
     if tickers:
         tickers = [t.strip().upper().replace(".IS", "") for t in tickers]
         return (sector or "CUSTOM"), tickers
     if not sector:
         raise ValueError("Give either a sector name or an explicit ticker list")
     groups = build_sector_peer_groups()
-    q = _norm(sector).replace(" sektoru", "").replace(" sektor", "").strip()
-    exact = [g for g in groups if _norm(g) == q]
-    partial = [g for g in groups if q in _norm(g) or any(w == q for w in _norm(g).split())]
-    hits = exact or partial
+    names, by_ticker = _group_aliases()
+    q = _norm(sector)
+    for suffix in (" sektoru", " sektor", " sector"):
+        q = q.removesuffix(suffix)
+    q = q.strip()
+    exact = {g for a, gs in names.items() if a == q for g in gs}
+    if not exact and q in by_ticker:
+        exact = {by_ticker[q]}
+    partial = {g for a, gs in names.items() if q and q in a for g in gs}
+    hits = sorted(exact or partial)
     if len(hits) == 1:
         return hits[0], groups[hits[0]]
     raise ValueError(f"Sector '{sector}' is {'ambiguous' if hits else 'unknown'}: "
@@ -74,13 +95,22 @@ def rank_sector_relative_strength(sector: str | None = None, tickers=None, as_of
     for h in windows:
         if len(panel) <= h:
             continue
+        d0, d1 = panel.index[-1 - h], panel.index[-1]
         r = panel.iloc[-1] / panel.iloc[-1 - h] - 1
+        missing = r.index[r.isna()].tolist()
+        if missing:
+            warnings.append(f"MISSING_BAR: {missing} have no close on {d0.date()} or {d1.date()}; "
+                            f"excluded from the {h}d ranking")
+        r = r.dropna()
+        if r.empty:
+            continue
         med = float(r.median())
-        xu_r = float(xu.iloc[-1] / xu.iloc[-1 - h] - 1)
+        # same two sessions as the stocks (Yahoo's XU100 misses some sessions, e.g. 25 December)
+        xu_r = float(xu.asof(d1) / xu.asof(d0) - 1)
         lag = r - med
         ranks = r.rank(ascending=False, method="min").astype(int)
         rows = []
-        for t in members:
+        for t in r.index:
             rows.append({
                 "ticker": t,
                 "return": round(float(r[t]), 5),
@@ -115,6 +145,7 @@ def catchup_events(panel: pd.DataFrame, xu: pd.Series, window: int = 20, lag_thr
     worst = lag.eq(lag.min(axis=1), axis=0)
     start = pd.Timestamp(start or config.ANALYSIS_START)
     end = pd.Timestamp(end or config.AS_OF)
+    last_i = int(panel.index.searchsorted(end, side="right")) - 1     # forward windows close at `end`
     rows = []
     for t in panel.columns:
         flag = lag[t] <= lag_threshold
@@ -131,7 +162,7 @@ def catchup_events(panel: pd.DataFrame, xu: pd.Series, window: int = 20, lag_thr
             row = {"date": d, "ticker": t, "window_return": r.at[d, t], "sector_median": med.at[d],
                    "lag": lag.at[d, t], "xu100_window_return": xu_r.at[d]}
             for f in forward:
-                if i + f < len(panel):
+                if i + f <= last_i:
                     own = panel[t].iloc[i + f] / panel[t].iloc[i] - 1
                     peer = float((panel[others].iloc[i + f] / panel[others].iloc[i] - 1).median())
                     rel = own - peer
