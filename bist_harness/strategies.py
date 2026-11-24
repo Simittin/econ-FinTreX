@@ -14,14 +14,15 @@ import pandas as pd
 from . import config
 from .backtest import run_backtest
 from .data import get_close_panel, get_index_history, get_stock_history
-from .events import DEFAULT_CONDITIONS, detect_reversal_events
+from .events import EVENT_FAMILIES, condition_query, detect_reversal_events
 from .patterns import _parse
 from .sector import catchup_events, resolve_group
 
 
 def _technical_signals(spec, start, end) -> pd.DataFrame:
-    cond = spec.get("condition")
-    query = DEFAULT_CONDITIONS.get(cond, cond) if cond else None
+    if spec["event"] not in EVENT_FAMILIES:
+        raise ValueError(f"unknown event '{spec['event']}'. Allowed: {sorted(EVENT_FAMILIES)}")
+    query = condition_query(spec.get("condition"))
     frames = []
     for t in spec["tickers"]:
         ev = detect_reversal_events(t, families=[spec["event"]], start=start, end=end)
@@ -66,18 +67,85 @@ def _weekday_signals(spec, start, end) -> tuple[pd.DataFrame, int]:
     return pd.DataFrame(rows, columns=["date", "ticker"]), last_out - first_out + 1
 
 
-def backtest_strategy(spec: dict, start=None, end=None) -> dict:
-    start = pd.Timestamp(start or config.ANALYSIS_START)
-    end = min(pd.Timestamp(end or config.AS_OF), pd.Timestamp(config.AS_OF))
-    kind = spec["type"]
+STRATEGY_TYPES = {
+    "technical_event": {"required": ["tickers", "event"], "optional": {"condition": None, "hold": 5,
+                                                                         "episodes_only": True}},
+    "sector_catchup": {"required": ["sector | tickers"], "optional": {"window": 20, "lag_threshold": -0.05,
+                                                                       "hold": 10, "require_strong_sector": True}},
+    "weekday": {"required": ["ticker", "pattern"], "optional": {}},
+}
+
+
+def strategy_signals(spec: dict, start, end) -> tuple[pd.DataFrame, int, list[str]]:
+    """(signals [date, ticker], holding days, strategy universe). Signals at t use data <= t only."""
+    kind = spec.get("type")
+    if kind not in STRATEGY_TYPES:
+        raise ValueError(f"Unknown strategy type '{kind}'. Allowed: {sorted(STRATEGY_TYPES)}")
+    missing = [f for f in STRATEGY_TYPES[kind]["required"]
+               if not any(spec.get(k) for k in f.split(" | "))]
+    if missing:
+        raise ValueError(f"strategy '{kind}' needs {missing}; optional (default): {STRATEGY_TYPES[kind]['optional']}")
     if kind == "technical_event":
-        sig, hold = _technical_signals(spec, start, end), spec.get("hold", 5)
-    elif kind == "sector_catchup":
-        sig, hold = _catchup_signals(spec, start, end), spec.get("hold", 10)
-    elif kind == "weekday":
-        sig, hold = _weekday_signals(spec, start, end)
-    else:
-        raise ValueError(f"Unknown strategy type '{kind}'")
-    res = run_backtest(sig, hold, start, end, name=spec.get("name", kind))
+        return _technical_signals(spec, start, end), spec.get("hold", 5), [t.upper() for t in spec["tickers"]]
+    if kind == "sector_catchup":
+        return _catchup_signals(spec, start, end), spec.get("hold", 10), \
+            resolve_group(spec.get("sector"), spec.get("tickers"))[1]
+    sig, hold = _weekday_signals(spec, start, end)
+    return sig, hold, [spec["ticker"].upper()]
+
+
+MIN_FOLD_SESSIONS = 20      # a walk-forward fold shorter than ~one month says nothing
+
+
+def _clamp(start, end):
+    return pd.Timestamp(start or config.ANALYSIS_START), min(pd.Timestamp(end or config.AS_OF), pd.Timestamp(config.AS_OF))
+
+
+def backtest_strategy(spec: dict, start=None, end=None, folds: int = 0) -> dict:
+    """Full-period backtest; with folds > 1 also the walk-forward table, from the SAME signals
+    (generating signals is the expensive part, so it is done once)."""
+    start, end = _clamp(start, end)
+    sig, hold, universe = strategy_signals(spec, start, end)
+    res = run_backtest(sig, hold, start, end, name=spec.get("name", spec["type"]), tickers=universe)
     res["spec"] = spec
+    if folds and folds > 1:
+        res["walk_forward"] = _walk_forward(sig, hold, universe, start, end, folds)
     return res
+
+
+def walk_forward(spec: dict, start=None, end=None, folds: int = 3) -> dict:
+    """The SAME fixed rule on consecutive, non-overlapping periods (doc section 18).
+
+    No parameter is fitted on any period, so every fold is out-of-sample for the rule; what this measures
+    is stability: a rule that beats the benchmarks in one period only is not a reliable rule.
+    """
+    start, end = _clamp(start, end)
+    sig, hold, universe = strategy_signals(spec, start, end)      # causal: same signals as fold-by-fold
+    return _walk_forward(sig, hold, universe, start, end, folds)
+
+
+def _walk_forward(sig, hold, universe, start, end, folds) -> dict:
+    from .backtest import backtest_calendar, split_periods
+    n_sessions = len(backtest_calendar(start, end))
+    if n_sessions < folds * MIN_FOLD_SESSIONS:
+        return {"status": "SKIPPED", "folds": [],
+                "reason": f"{n_sessions} sessions in the period; {folds} folds need at least "
+                          f"{folds * MIN_FOLD_SESSIONS} ({MIN_FOLD_SESSIONS} per fold)", "warnings": []}
+    rows = []
+    for fs, fe in split_periods(start, end, folds):
+        r = run_backtest(sig, hold, fs, fe, tickers=universe)
+        b = r["scenarios"][config.BASE_COST]
+        rows.append({"start": str(fs.date()), "end": str(fe.date()), "n_trades": r["n_trades"],
+                     "cumulative_return": b["cumulative_return"], "sharpe": b["sharpe"],
+                     "win_rate": b.get("win_rate"), "vs_xu100": r["benchmark_difference_vs_xu100_base_cost"],
+                     "vs_policy_rate": r["difference_vs_policy_rate_base_cost"]})
+    out = {"folds": rows, "cost_scenario": config.BASE_COST,
+           "folds_beating_xu100": sum(r["vs_xu100"] > 0 for r in rows),
+           "folds_beating_policy_rate": sum(r["vs_policy_rate"] > 0 for r in rows),
+           "rule": "same fixed rule on consecutive non-overlapping periods; no fitting, so each fold is out-of-sample",
+           "warnings": []}
+    thin = [r["start"] for r in rows if r["n_trades"] < config.MIN_EVENTS_WARNING]
+    if thin:
+        out["warnings"].append(f"WALK_FORWARD_THIN_FOLDS: fewer than {config.MIN_EVENTS_WARNING} trades in folds "
+                               f"starting {thin}")
+    return out

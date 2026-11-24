@@ -53,3 +53,11 @@ def test_trading_calendar_includes_bist_sessions_missing_from_xu100():
     cal = trading_calendar()
     assert pd.Timestamp("2025-12-25") in cal                   # BIST open, Yahoo XU100 has no bar
     assert cal.max() <= pd.Timestamp(config.AS_OF)
+
+
+def test_unknown_ticker_is_never_downloaded(monkeypatch):
+    import pytest
+    monkeypatch.delenv("BIST_ALLOW_DOWNLOAD", raising=False)
+    with pytest.raises(ValueError, match="not in the frozen snapshot"):
+        get_stock_history("ZZZZZ")
+    assert not (config.RAW_DIR / "ZZZZZ.IS.parquet").exists()

@@ -3,8 +3,8 @@
 Timing rules (no look-ahead):
 * An event on date t uses only bars <= t. Pivot-type events (RSI troughs/peaks)
   are dated on their CONFIRMATION day (pivot + k bars), not on the pivot itself.
-* Forward return h = close[t+h] / close[t] - 1. If t+h is after the last
-  available bar (AS_OF), the event is INCOMPLETE for h and excluded from that
+* Forward return h = close[t+h] / close[t] - 1. If t+h is after the period end
+  (`end`, at most AS_OF), the event is INCOMPLETE for h and excluded from that
   horizon's statistics; incomplete events are counted and listed separately.
 """
 from __future__ import annotations
@@ -143,9 +143,10 @@ def detect_events(ind: pd.DataFrame, market: pd.DataFrame | None = None, event_c
     cfg = {**DEFAULT_EVENT_CONFIG, **(event_config or {})}
     ctx = add_context(ind, market, cfg)
     flags = raw_event_flags(ctx, cfg)
-    fwd = forward_returns(ctx["close"], horizons)
     start = pd.Timestamp(start or config.ANALYSIS_START)
     end = pd.Timestamp(end or config.AS_OF)
+    # forward windows close at `end` (team decision 2026-11-24): a study "up to end" never sees later prices
+    fwd = forward_returns(ctx["close"].loc[:end], horizons).reindex(ctx.index)
     in_period = (ctx.index >= start) & (ctx.index <= end)
     rows = []
     for name in families or EVENT_FAMILIES:
@@ -208,8 +209,8 @@ def summarize_events(ev: pd.DataFrame, horizons=config.FORWARD_HORIZONS, success
     if len(complete) < min_events:
         out["warnings"].append(f"SMALL_SAMPLE: only {len(complete)} complete events (< {min_events})")
     if out["n_incomplete"]:
-        out["warnings"].append(f"INCOMPLETE_FORWARD_WINDOW: {out['n_incomplete']} event(s) near AS_OF excluded "
-                               f"from {success_horizon}d statistics")
+        out["warnings"].append(f"INCOMPLETE_FORWARD_WINDOW: {out['n_incomplete']} event(s) near the period end "
+                               f"excluded from {success_horizon}d statistics")
     return out
 
 
@@ -227,6 +228,24 @@ DEFAULT_CONDITIONS = {
     "HIGH_VOL": "vol_regime == 'HIGH_VOL'",
     "LOW_VOL": "vol_regime == 'LOW_VOL'",
 }
+
+
+BASIC_CONDITIONS = [k for k in DEFAULT_CONDITIONS if "&" not in k and k != "ALL"]
+
+
+def condition_query(cond: str | None) -> str | None:
+    """Condition NAME(S) -> pandas query. Only names from DEFAULT_CONDITIONS are accepted (combine with '&');
+    free-text queries are rejected so that a model cannot pass arbitrary expressions."""
+    if not cond or cond.strip().upper() == "ALL":
+        return None
+    key = cond.strip().upper()
+    if key in DEFAULT_CONDITIONS:
+        return DEFAULT_CONDITIONS[key]
+    parts = [p.strip() for p in key.split("&")]
+    bad = [p for p in parts if p not in BASIC_CONDITIONS]
+    if bad:
+        raise ValueError(f"unknown condition {bad}. Allowed: {BASIC_CONDITIONS} (combine with '&')")
+    return " and ".join(DEFAULT_CONDITIONS[p] for p in parts)
 
 
 def compare_conditions(ev: pd.DataFrame, conditions: dict | None = None, **kw) -> dict:

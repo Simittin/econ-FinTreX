@@ -194,6 +194,9 @@ def fx_stock_relationship(ticker: str, start=None, end=None, fx: str = "usdtry",
            "n_periods": int(len(w)), "warnings": []}
     if len(w) < 20:
         out["warnings"].append(f"SMALL_SAMPLE: only {len(w)} periods")
+    if len(w) < 3:      # a correlation needs at least 3 pairs (and 2 for the next-period version)
+        out["status"] = "INSUFFICIENT_DATA"
+        return out
     r, p = stats.pearsonr(w["fx"], w["stock"])
     slope = stats.linregress(w["fx"], w["stock"])
     out["same_period"] = {"correlation": round(float(r), 4), "p_value": round(float(p), 4),

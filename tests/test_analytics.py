@@ -81,3 +81,74 @@ def test_costs_reduce_returns():
     d1 = bt.daily_strategy_returns(tr, {"X": px}, idx, 0.0015)
     assert (1 + d1).prod() < (1 + d0).prod()
     assert np.isclose((1 + d0).prod() - 1, 0.1)
+
+
+def test_sector_names_from_document_labels_and_tickers():
+    import pytest
+    from bist_harness.sector import resolve_group
+    assert resolve_group("Banking")[0] == "Bankacilik"                 # simplified labels of doc section 5
+    assert resolve_group("Retail Trade")[0] == "Perakende"
+    assert resolve_group("Retail")[0] == "Perakende"                   # 'Retail Trade' + 'Retail / Apparel'
+    assert resolve_group("Telecommunications sector")[0] == "Telekomunikasyon"
+    assert resolve_group("Transportation / Airlines")[0] == "Havacilik_Lojistik"
+    assert resolve_group("Cement")[0] == "Insaat_Yapi_Malzemeleri"
+    assert resolve_group("AKBNK sektörü")[0] == "Bankacilik"           # a member ticker names its group
+    with pytest.raises(ValueError, match="ambiguous"):
+        resolve_group("Chemicals")                                     # Plastics vs Fertilizer: two groups
+
+
+def test_weekday_pattern_condition_must_precede_outcome():
+    import pytest
+    for bad in ("WED- => TUE+", "FRI+ => MON+", "MON-,THU- => WED+"):
+        with pytest.raises(ValueError, match="before every outcome day"):
+            _parse(bad)
+    with pytest.raises(ValueError, match="bad weekday token"):
+        _parse("MON-,XYZ+ => FRI+")
+    with pytest.raises(ValueError, match="bad up/down"):
+        _parse("DDX => UU")
+    assert _parse("POST_LARGE_DOWN")[2] == [1, 1, 1]                  # outcome parsed to signs, not 'UUU'
+
+
+def test_weekday_strategy_rejects_lookahead_pattern():
+    from bist_harness import tools
+    out = tools.run_backtest({"type": "weekday", "ticker": "THYAO", "pattern": "WED- => TUE+"})
+    assert "error" in out and "before every outcome day" in out["error"]
+
+
+def test_post_large_down_preset_runs():
+    from bist_harness.patterns import test_weekday_pattern
+    res = test_weekday_pattern("THYAO", "POST_LARGE_DOWN")
+    assert res["pattern_type"] == "large_down" and res["periods"]["in_sample"]["n_opportunities"] > 0
+
+
+def test_in_sample_and_out_of_sample_never_overlap():
+    from bist_harness import tools
+    out = tools.test_weekday_pattern("THYAO", "MON- => FRI+", out_sample_start="2026-01-01")
+    assert out["periods"]["in_sample"]["end"] == "2025-12-31"          # defaults to the day before OOS
+    assert out["periods"]["out_of_sample"]["start"] == "2026-01-01"
+    bad = tools.test_weekday_pattern("THYAO", "MON- => FRI+", in_sample_end="2026-03-31",
+                                     out_sample_start="2026-01-01")
+    assert "error" in bad and "overlaps" in bad["error"]
+
+
+def test_backtest_calendar_keeps_sessions_missing_from_xu100():
+    cal = bt.backtest_calendar("2024-01-01", config.AS_OF)
+    assert pd.Timestamp("2024-12-25") in cal and pd.Timestamp("2025-12-25") in cal
+    assert cal.max() <= pd.Timestamp(config.AS_OF)
+
+
+def test_turkish_sector_labels():
+    from bist_harness.sector import resolve_group
+    for name, group in (("Çimento", "Insaat_Yapi_Malzemeleri"), ("havayolu", "Havacilik_Lojistik"),
+                        ("Elektrik", "Enerji"), ("gayrimenkul", "GYO"), ("aracı kurum", "Sigorta_Araci_Kurum"),
+                        ("beyaz eşya", "Dayanikli_Tuketim"), ("Petrol", "Petrokimya_Endustri")):
+        assert resolve_group(name)[0] == group, name
+
+
+def test_sector_ranking_survives_a_member_without_a_bar():
+    from bist_harness import tools
+    out = tools.rank_sector_relative_strength(sector="Otomotiv", date="2024-08-19", windows=[20])
+    assert "error" not in out
+    assert any(w.startswith("MISSING_BAR") for w in out["warnings"])
+    w = out["windows"]["20d"]
+    assert len(w["peers"]) < len(out["members"])                      # the stock without a bar is excluded
