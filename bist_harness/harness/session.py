@@ -499,11 +499,15 @@ class AnalysisSession:
                                 args=args)
         if len(focus) > 20:
             return self._result(False, "BAD_ARGUMENTS", "at most 20 focus tickers", name="select_universe", args=args)
-        notes = []
+        # Issues of THIS selection: they replace the previous selection's issues only when the call succeeds,
+        # so a corrected re-selection (e.g. a wrong end date fixed) unblocks the session. Issues found in the
+        # question itself (source != select_universe) are never removed.
+        notes, new_issues = [], []
         unknown = [t for t in focus if t not in known]
         for t in unknown:
-            self.issues.append(quality._issue("UNKNOWN_TICKER_OR_NO_PRICES",
-                                              f"{t} is not in the study universe (config/universe.csv)", ticker=t))
+            new_issues.append(quality._issue("UNKNOWN_TICKER_OR_NO_PRICES",
+                                             f"{t} is not in the study universe (config/universe.csv)", ticker=t,
+                                             source="select_universe"))
             notes.append(f"{t} is not in the study universe: the analysis will be ANALYSIS_UNSAFE")
         try:
             s = pd.Timestamp(start or config.ANALYSIS_START)
@@ -512,13 +516,15 @@ class AnalysisSession:
             return self._result(False, "BAD_ARGUMENTS", f"dates must be YYYY-MM-DD: {ex}", name="select_universe",
                                 args=args)
         if e_req > pd.Timestamp(config.AS_OF):
-            self.issues.append(quality._issue("LOOKAHEAD_DATE_AFTER_AS_OF",
-                                              f"requested period ends {e_req.date()}, after {config.AS_OF}"))
+            new_issues.append(quality._issue("LOOKAHEAD_DATE_AFTER_AS_OF",
+                                             f"requested period ends {e_req.date()}, after {config.AS_OF}",
+                                             source="select_universe"))
             notes.append(f"period end {e_req.date()} is after the analysis date {config.AS_OF}: ANALYSIS_UNSAFE")
         e = min(e_req, pd.Timestamp(config.AS_OF))
         if s > e:
             return self._result(False, "BAD_ARGUMENTS", f"start {s.date()} is after end {e.date()}",
                                 name="select_universe", args=args)
+        self.issues = [i for i in self.issues if i.get("source") != "select_universe"] + new_issues
         self.universe = {"tickers": focus, "sector_group": group, "peers": members}
         self.period = {"start": str(s.date()), "end": str(e.date())}
         self.store.update_session(self.id, universe=self.universe, period=self.period)
