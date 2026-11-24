@@ -403,10 +403,11 @@ def check_data_quality(tickers: list[str] | None = None, start: str | None = Non
 
 
 def build_evidence_bundle(analysis_id: str) -> dict:
-    """Full observed context and committed evidence set of an analysis (provided by the harness)."""
-    def body(w):
-        raise RuntimeError("evidence bundles are built by the harness session (bist_harness.harness)")
-    return _wrap("build_evidence_bundle", {"analysis_id": analysis_id}, body)
+    """Observed context (every tool call of the analysis) and the committed evidence set (E1, E2, ...)
+    of an analysis logged by the harness. Inside a running analysis the harness answers with the live bundle."""
+    from .harness.store import load_bundle
+
+    return _wrap("build_evidence_bundle", {"analysis_id": analysis_id}, lambda w: load_bundle(analysis_id))
 
 
 # ----------------------------------------------------------------------------- tool descriptions

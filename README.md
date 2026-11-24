@@ -20,13 +20,13 @@ Seçilmiş 30 BIST 100 hissesi için **eğitim amaçlı** bir finansal araştır
 | 2 | Temel veriler: KAP'taki orijinal XBRL rakamları, açıklama zamanı, sektöre özel metrikler, iyileşen çeyrek, açıklama sonrası anormal getiri | ✅ |
 | 3 | Makro (EVDS, TCMB, FRED), veri kalitesi ve risk kapısı, sermaye artırımı fiyat düzeltmeleri | ✅ |
 | 4a | 15 MCP aracı ([tools.py](bist_harness/tools.py)) ve MCP sunucusu ([mcp_server.py](mcp_server.py)) | ✅ |
-| 4b | Durum makinesi (17 adım ve araç izinleri), kanıt paketi, karar kaydı ve replay (SQLite), insan onayı | ⏳ Sırada |
+| 4b | Harness ([bist_harness/harness](bist_harness/harness)): 17 adım ve araç izinleri, kanıt paketi, açıklama denetimi, risk kapısı, karar kaydı ve replay (SQLite), insan onayı, deney anahtarları B–E. Bkz. 6a | ✅ |
 | 4c | Haber katmanı (önerilen kaynak: KAP bildirimleri; onay bekliyor) ve konuşma katmanı (hocanın video listesi bekleniyor) | ⏳ |
 | 4d | Strateji varyantları A–E (doküman 29. bölüm) | ⏳ |
 | 5 | İnce ayar verisi (soru → araç çağrısı → araç çıktısı → açıklama), QLoRA, Ollama ile yerel çalıştırma | ⏳ |
 | 6 | Harness deneyleri A–E, temel model ile ince ayarlı modelin karşılaştırması, raporlar, demo | ⏳ |
 
-Otomatik testler: **70 test** (`python -m pytest -q`).
+Otomatik testler: **88 test** (`python -m pytest -q`).
 
 ---
 
@@ -38,7 +38,8 @@ Python **3.14** ile test edildi (Windows). Repoda veri anlık görüntüleri (sn
 python -m venv .venv
 .\.venv\Scripts\activate
 pip install -r requirements.txt
-python -m pytest -q            # 70 test
+python -m pytest -q            # 88 test
+python scripts/demo_harness.py # harness ile uçtan uca örnek analiz (modelsiz)
 python mcp_server.py           # MCP sunucusu (stdio)
 ```
 
@@ -68,7 +69,7 @@ Her araç düz bir `dict` döner (JSON'a çevrilebilir). Ortak alanlar: `tool`, 
 ```
 Yerel LLM (Ollama, ince ayarlı)          ← soruyu anlar, araç seçer, kanıta dayalı açıklama yazar   [5. adım]
         │  araç çağrısı (JSON)
-Harness: durum makinesi + izinler        ← sıra, izinli araçlar, kanıt paketi, risk kapısı,          [4b]
+Harness: durum makinesi + izinler        ← sıra, izinli araçlar, kanıt paketi, risk kapısı,          ✅
          + kanıt + karar kaydı              izin verilen eylemler, insan onayı, replay
         │  MCP (stdio)
 mcp_server.py → bist_harness/tools.py    ← 15 deterministik araç; tüm sayıları bunlar hesaplar       ✅
@@ -96,6 +97,8 @@ bist_harness/
   macro.py         Dolar/TL, Euro/TL, TÜFE, TCMB politika faizi, Fed; kur ile hisse ilişkisi
   quality.py       Veri kalitesi ve risk kapısı
   tools.py         15 MCP aracı (JSON giriş/çıkış)
+  harness/         states.py (adımlar, izinler, eylem seti) · session.py (oturum) · evidence.py (kanıt yolu, sayı denetimi)
+                   store.py (SQLite kayıt, bellek, replay) · review.py (terminalde insan onayı)
 config/
   universe.csv            30 ana hisse (role=core) ve 68 emsal hisse (role=peer), 19 sektör grubu; ana hisselerde doküman sektörü ve Türkçesi
   corporate_actions.csv   Yahoo'nun düzeltmediği sermaye artırımları (oranlar KAP'tan)
@@ -105,8 +108,10 @@ data/
   macro/                  usdtry, eurtry, cpi_index, policy_rate, fed_upper, fed_lower
 scripts/
   fetch_kap_financial_reports.py   Eksik hisselerin KAP raporlarını çekmek için (TRALT/TRMET/TRENJ böyle eklendi)
+  demo_harness.py                  Senaryo 1'in harness üzerinden modelsiz, uçtan uca çalıştırılması
+runs/                     harness.db: karar kaydı (git'e girmez)
 mcp_server.py             MCP sunucusu (mcp 2.x, stdio)
-tests/                    70 test: look-ahead, formüller, temel veri, makro, kalite kapısı, MCP, ekip kararları (test_package2)
+tests/                    88 test: look-ahead, formüller, temel veri, makro, kalite kapısı, MCP, ekip kararları, harness
 ```
 
 ---
@@ -164,7 +169,7 @@ tests/                    70 test: look-ahead, formüller, temel veri, makro, ka
 | `get_speech_features` | ⏳ Şimdilik `NOT_AVAILABLE` | — |
 | `run_backtest` | 4 maliyet senaryosu, Sharpe (politika faizine göre), maksimum düşüş, kazanma oranı, XU100 ve **politika faizi** farkı, **reel (TÜFE) getiri**, **walk-forward dilimleri**; `sector_catchup` için **isabet oranı, açığın kapanma oranı, yanlış pozitifler** | 1 |
 | `check_data_quality` | PASS / PASS_WITH_WARNINGS / INVESTIGATE / ANALYSIS_UNSAFE / HARD_BLOCK | hepsi |
-| `build_evidence_bundle` | ⏳ Harness'a bağlanacak | hepsi |
+| `build_evidence_bundle` | Bir analizin gözlenen bağlamı (tüm çağrılar) ve kanıt seti (E1…); analiz sırasında harness canlı paketi döner | hepsi |
 
 `run_backtest` strateji tipleri:
 - `{"type": "technical_event", "tickers": [...], "event": "BB_LOWER_TOUCH", "condition": "RSI_LOCAL_LOW & VOLUME_HIGH", "hold": 5}`
@@ -176,6 +181,48 @@ tests/                    70 test: look-ahead, formüller, temel veri, makro, ka
 Koşullar (`detect_reversal_events(conditions=[...])` ve strateji `condition`) **yalnızca adla** verilir: `RSI_LOCAL_LOW`, `VOLUME_HIGH`, `KAMA_FLAT`, `SUPERTREND_BEARISH`, `BELOW_CLOUD`, `XU100_UP`, `XU100_DOWN`, `HIGH_VOL`, `LOW_VOL`; `&` ile birleştirilebilir. Serbest sorgu metni reddedilir (model keyfi ifade çalıştıramaz).
 
 **Araç açıklamaları** (`tools._describe`) izin verilen değerleri (olay adları, koşullar, desenler, strateji alanları, sektör grupları) koddaki sabitlerden üretir; elle güncellenmez. Toplam ~1.600 token. Bilinmeyen metrik, olay, koşul, strateji tipi veya eksik alan, izin verilen listeyi içeren bir hata döndürür.
+
+---
+
+## 6a. Harness (doküman 17, 20–30)
+
+Model (ya da bir betik) analizi **yalnızca** `session.step(ad, argümanlar)` ile yürütür; `ad` bir MCP aracı ya da bir harness eylemidir. Harness adımın o durumda izinli olup olmadığına karar verir, çalıştırır, kaydeder ve yapılandırılmış bir sonuç döner. Reddedilen her adım bir kodla kayda geçer (deney metrikleri buradan çıkar).
+
+```python
+from bist_harness.harness import AnalysisSession
+s = AnalysisSession("Perakendede geride kalan hisse var mı?")
+s.step("advance")                                                   # START -> SELECT_UNIVERSE
+s.step("select_universe", {"sector": "Perakende"})
+s.observation()                                                     # durum, izinli araçlar/eylemler, kanıtlar, kapı
+...
+s.step("commit_evidence", {"call_id": "C3", "path": "windows.20d.peers[ticker=MAVI].lag_vs_sector_median"})
+s.step("conclude", {"action": "WATCH", "explanation": "MAVI ... (E1)"})
+```
+Tam örnek: `python scripts/demo_harness.py` (insan onayı terminalden; `--auto-review` ile etkileşimsiz).
+
+| Kural | Ne yapar | Ret kodu |
+|---|---|---|
+| Araç izinleri | Her adım sadece kendi araçlarını açar (`states.STATE_TOOLS`) | `TOOL_NOT_ALLOWED_IN_STATE` |
+| Zorunlu adımlar | START, SELECT_UNIVERSE, LOAD_MARKET_DATA, CHECK_DATA_QUALITY, BUILD_EVIDENCE, RISK_GATE, GENERATE_EXPLANATION, HUMAN_REVIEW, LOG_AND_CLOSE atlanamaz; diğerleri **gerekçeyle** atlanır | `MANDATORY_STATE_SKIP`, `REASON_REQUIRED` |
+| Çıkış koşulları | Evren seçilmeden, `check_data_quality` çalışmadan, kanıt girilmeden, sonuç ve insan onayı olmadan ilerlenmez | `EXIT_CONDITION_UNMET` |
+| Geri dönüş | BUILD_EVIDENCE…RUN_BACKTEST arasından analiz adımlarına dönülebilir; risk kapısından sonra dönülemez | `INVALID_TRANSITION` |
+| Tarih sınırı | Tarih argümanları yalnızca `YYYY-AA-GG` (başka biçim `BAD_ARGUMENTS`). 10.09.2026 sonrası tarihli çağrı **çalıştırılmaz**. Soruda sonrası bir tarih, ay ("Ekim 2026"), çeyrek ("2026/Q3") ya da yıl ("2027") geçerse kapı HARD_BLOCK olur; açıklamada geçerse reddedilir | `LOOKAHEAD_REQUEST` |
+| Kanıt | Model değeri yazmaz, **yolu** gösterir (`windows.20d.peers[ticker=MAVI].lag_vs_sector_median`, `quarters[period=2026/Q2].ebitda_margin_q`); değeri harness araç çıktısından okur. Etikette değerde olmayan sayı olamaz | `EVIDENCE_PATH_ERROR`, `EVIDENCE_LABEL_NUMBER` |
+| Açıklama | En az bir kanıt kimliği (E1…) anılmalı; her sayı ve tarih kanıt değerlerinde, kanıt çağrılarının girdilerinde ya da soruda olmalı (yuvarlama/kesme kabul, tam sayılar birebir, yüzde ↔ oran dönüşümü kabul, işaret kelimeyle verilebilir). Modelin türettiği sayı (15/24 → %62,5) reddedilir: hesabı araçlar yapar | `CONCLUSION_REJECTED` |
+| Eylem seti | 8 eylem (doküman 17); BUY/SELL vb. reddedilir | `ACTION_NOT_ALLOWED` |
+| Risk kapısı | Kanıtın geldiği çağrılar + evren hisseleri `quality.check_data_quality`'den geçer, look-ahead tüm çağrılarda taranır. HARD_BLOCK/ANALYSIS_UNSAFE → sadece ANALYSIS_UNSAFE; INVESTIGATE → aday etiketleri yasak | `GATE_FORBIDS` |
+| Aday etiketleri | `*_CANDIDATE` için kendi analiz aracından **ve** `run_backtest`'ten kanıt şart (ekip kararı 24.11) | `CANDIDATE_WITHOUT_SOURCE/BACKTEST` |
+| Güvenli başarısızlık | 3 reddedilmiş açıklamadan sonra harness sonucu INVESTIGATE (kapı güvensizse ANALYSIS_UNSAFE) yapar ve açıklamayı kanıt değerlerinden **kendisi** yazar | `FORCED_BY_HARNESS` |
+| İnsan onayı | ACCEPT / MODIFY (yeni eylemle) / REJECT + gerekçe; hiçbir sonuç emre dönüşmez | — |
+| Kayıt | `runs/harness.db` (SQLite): oturum, kod sürümü, veri özeti (hash), her adım, her çağrı ve çıktısı, kanıtlar, sonuç denemeleri, kapı raporu, insan kararı | — |
+| Bellek | Aynı hisselerin kapanmış geçmiş analizleri (insan kararı ve gerekçesiyle) evren seçilince gösterilir | — |
+| Replay | `replay_analysis(id)` tüm çağrıları yeniden çalıştırır, çıktıları ve kanıt değerlerini karşılaştırır → tekrarlanabilirlik oranı | — |
+
+`commit_evidence` hem BUILD_EVIDENCE'ta hem RUN_BACKTEST'te izinli: backtest sonuçları da kanıttır (doküman 25, E7) ve doküman sırasında BUILD_EVIDENCE'tan sonra gelir.
+
+**Deney anahtarları** (doküman 30): `HarnessConfig.preset("B"|"C"|"D"|"E")`. B = sadece araçlar (izin, sıra, eylem seti yok); C = + durumlar, araç izinleri, eylem seti; D = + kanıt, sayı denetimi, risk kapısı; E = + bellek ve insan onayı. A (araçsız ham LLM) harness dışında çalışır. `session.metrics()` her oturum için hatalı araç çağrısı oranı, ret kodları, desteklenmeyen sayı/tarih bulguları, sonuç denemeleri ve zorla düzeltme bilgisini verir.
+
+İnsan onayı komut satırından: `python -m bist_harness.harness.review --pending` (bekleyenler), `python -m bist_harness.harness.review <id>`.
 
 ---
 
@@ -256,11 +303,7 @@ Eşikler `quality.THRESHOLDS`, seviyeler `quality.SEVERITY` içinde.
 ## 10. Sıradaki işler
 
 0. **Ekip kararları (24.11.2026):** ileri getiri `end`'de kapanır ✅, politika faizi + reel getiri ✅, walk-forward ✅, holding/GYO/aracı kurum UNDETERMINED ✅ (bkz. 7. bölüm). Kalan: haber kaynağı KAP bildirimleri (önce ham KAP verisinde finansal rapor dışı bildirimler var mı bakılacak).
-1. **Harness ([4b]):**
-   - 17 adımlı durum makinesi ve her adımda izinli araç tablosu (doküman 23. bölüm).
-   - Kanıt paketi: gözlenen bağlam ve sonucu destekleyen kanıtlar (E1, E2, …); kanıtta olmayan sayı açıklamada geçerse reddedilir.
-   - İzin verilen eylem seti: HOLD, WATCH, INVESTIGATE, POTENTIAL_CATCH_UP_CANDIDATE, TECHNICAL_REVERSAL_CANDIDATE, FUNDAMENTAL_IMPROVEMENT_CANDIDATE, REJECT_SIGNAL, ANALYSIS_UNSAFE.
-   - SQLite karar kaydı, replay ve insan onayı.
+1. **Harness ([4b]):** ✅ bkz. 6a. Model bağlantısı 5. adımda `session.step` / `session.observation` üzerinden yapılacak.
 2. **Haber ve konuşma:** `get_news_events` KAP bildirimlerine bağlanacak (onay bekliyor); video listesi bekleniyor.
 3. **Strateji varyantları A–E** ve aynı backtest metrikleriyle karşılaştırılması.
 4. **Model (5. adım):**
