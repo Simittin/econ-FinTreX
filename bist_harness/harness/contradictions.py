@@ -1,0 +1,222 @@
+"""Contradiction detection of the orchestrator (project document section 20: "merges evidence, detects
+contradictions and requests verification").
+
+A candidate label is a strong claim. It is CONTRADICTED when the session's own tool outputs say otherwise, and
+then it is not allowed. All successful calls of the session are considered, not only the committed evidence:
+a model must not be able to hide a contradicting verification by simply not committing it.
+
+Thresholds are not tuned to questions: 0.5 is the coin-flip line (a rule that works at most half of the time
+does not support a candidate), and a "countable" sample uses the risk gate's own very-small-sample limit.
+
+Blocking findings remove a candidate from the legal actions; informational findings are shown to the human
+reviewer (doc section 27) and logged.
+"""
+from __future__ import annotations
+
+from ..quality import THRESHOLDS
+
+COIN_FLIP = 0.5
+MIN_COUNT = THRESHOLDS["very_small_sample"]          # fewer observations than this cannot support a candidate
+
+
+def _finding(rule: str, action: str | None, call_id: str, detail: str, blocking: bool) -> dict:
+    return {"rule": rule, "action": action, "call_id": call_id, "detail": detail, "blocking": blocking}
+
+
+def _ok_calls(calls: dict, tool: str) -> list[dict]:
+    return [c for c in calls.values() if c["tool"] == tool and c["status"] == "ok"]
+
+
+def _strategy_type(c: dict) -> str | None:
+    spec = c["output"].get("spec") or (c["args"].get("strategy") if isinstance(c["args"].get("strategy"), dict)
+                                        else None) or {}
+    if "variants" in c["output"]:
+        return "variants"
+    return spec.get("type")
+
+
+def _table_rows(t) -> list[dict]:
+    if isinstance(t, dict) and set(t) == {"columns", "rows"}:
+        return [dict(zip(t["columns"], r)) for r in t["rows"]]
+    return t if isinstance(t, list) else []
+
+
+# ----------------------------------------------------------------------------- catch-up
+def _catch_up(calls: dict) -> list[dict]:
+    a = "POTENTIAL_CATCH_UP_CANDIDATE"
+    out = []
+    ranks = _ok_calls(calls, "rank_sector_relative_strength")
+    if ranks:
+        hits = [(c["call_id"], w) for c in ranks for w, v in (c["output"].get("windows") or {}).items()
+                if v.get("sector_strong") and any(p.get("is_laggard") for p in v.get("peers", []))]
+        if not hits:
+            out.append(_finding("NO_LAGGARD_IN_STRONG_SECTOR", a, ranks[-1]["call_id"],
+                                "no window shows a laggard (lag <= -5 points) in a STRONG sector (median > 0 and "
+                                ">= XU100), the catch-up situation of doc section 11", True))
+    tests = [c for c in _ok_calls(calls, "run_backtest") if _strategy_type(c) == "sector_catchup"]
+    if not tests:
+        out.append(_finding("NO_CATCHUP_VERIFICATION", a, "", "no sector_catchup backtest verifies the catch-up "
+                                                               "rule", True))
+    else:
+        weak = []
+        for c in tests:
+            o = c["output"]
+            h = f"{o.get('hold_days', 10)}d"
+            hz = (o.get("catchup_study") or {}).get("horizons", {})
+            st = hz.get(h) or hz.get("10d") or {}
+            n, hit = st.get("n_complete") or 0, st.get("hit_rate_outperformed_peers")
+            if n < MIN_COUNT or hit is None or hit <= COIN_FLIP:
+                weak.append(f"{c['call_id']}: {h} hit rate {hit} over {n} laggard events")
+        if len(weak) == len(tests):
+            out.append(_finding("CATCHUP_NOT_SUPPORTED", a, tests[-1]["call_id"],
+                                "historically, laggards did not outperform their peers more often than not ("
+                                + "; ".join(weak) + ")", True))
+    return out
+
+
+# ----------------------------------------------------------------------------- technical reversal
+def _backtest_supports(c: dict) -> tuple[bool, str]:
+    o = c["output"]
+    if "variants" in o:
+        good = [v for v in o["variants"] if (v.get("n_trades") or 0) >= MIN_COUNT
+                and (v.get("win_rate") or 0) > COIN_FLIP and (v.get("cumulative_return") or 0) > 0]
+        return bool(good), f"{c['call_id']}: no variant with >= {MIN_COUNT} trades, win rate > 50% and positive return"
+    b = (o.get("scenarios") or {}).get("base", {})
+    n = o.get("n_trades") or 0
+    ok = n >= MIN_COUNT and (b.get("win_rate") or 0) > COIN_FLIP and (b.get("avg_trade_net_return") or 0) > 0
+    return ok, (f"{c['call_id']}: {n} trades, win rate {b.get('win_rate')}, average net trade return "
+                f"{b.get('avg_trade_net_return')}")
+
+
+def _technical(calls: dict) -> list[dict]:
+    a = "TECHNICAL_REVERSAL_CANDIDATE"
+    out = []
+    tests = [c for c in _ok_calls(calls, "run_backtest") if _strategy_type(c) in ("technical_event", "variants")]
+    if not tests:
+        out.append(_finding("NO_REVERSAL_VERIFICATION", a, "", "no technical_event or variants backtest verifies "
+                                                                "the reversal rule", True))
+    else:
+        res = [_backtest_supports(c) for c in tests]
+        if not any(ok for ok, _ in res):
+            out.append(_finding("REVERSAL_BACKTEST_NOT_SUPPORTED", a, tests[-1]["call_id"],
+                                "; ".join(d for _, d in res), True))
+    events = _ok_calls(calls, "detect_reversal_events")
+    if events:
+        weak = []
+        for c in events:
+            al = ((c["output"].get("conditions") or {}).get("ALL")) or {}
+            n, rate, strength = al.get("n_complete") or 0, al.get("success_rate_5d"), al.get("mean_strength_5d")
+            if n < MIN_COUNT or rate is None or rate <= COIN_FLIP or (strength is not None and strength <= 0):
+                weak.append(f"{c['call_id']} {c['output'].get('event')}: 5-day success {rate} over {n} episodes, "
+                            f"mean strength {strength}")
+        if len(weak) == len(events):
+            out.append(_finding("REVERSAL_HISTORY_WEAK", a, events[-1]["call_id"],
+                                "the event did not reverse more often than not historically (" + "; ".join(weak) + ")",
+                                True))
+    return out
+
+
+# ----------------------------------------------------------------------------- fundamentals
+def _fundamental(calls: dict) -> list[dict]:
+    a = "FUNDAMENTAL_IMPROVEMENT_CANDIDATE"
+    out = []
+    changes = _ok_calls(calls, "calculate_fundamental_change")
+    if changes:
+        latest = []
+        for c in changes:
+            rows = _table_rows(c["output"].get("quarters"))
+            if rows:
+                latest.append((c["call_id"], rows[-1].get("period"), rows[-1].get("label")))
+        if latest and not any(lab == "IMPROVING" for _, _, lab in latest):
+            out.append(_finding("LATEST_QUARTER_NOT_IMPROVING", a, latest[-1][0],
+                                "the latest disclosed quarter is not IMPROVING ("
+                                + "; ".join(f"{cid} {p}: {lab}" for cid, p, lab in latest) + ")", True))
+        for c in changes:
+            g = ((c["output"].get("group_comparison") or {}).get("IMPROVING") or {}).get("abn_vs_xu100_5d") or {}
+            if g.get("mean") is not None and g["mean"] <= 0:
+                out.append(_finding("IMPROVEMENT_NOT_REWARDED", a, c["call_id"],
+                                    f"improving quarters were followed by a mean 5-day abnormal return of "
+                                    f"{g['mean']} vs XU100 (n={g.get('n')})", False))
+    return out
+
+
+# ----------------------------------------------------------------------------- information for the reviewer
+def _benchmarks(calls: dict) -> list[dict]:
+    out = []
+    for c in _ok_calls(calls, "run_backtest"):
+        o = c["output"]
+        if o.get("benchmark_difference_vs_xu100_base_cost") is not None and o["benchmark_difference_vs_xu100_base_cost"] < 0:
+            out.append(_finding("UNDERPERFORMED_XU100", None, c["call_id"],
+                                f"after costs the rule trailed XU100 buy-and-hold by "
+                                f"{o['benchmark_difference_vs_xu100_base_cost']}", False))
+        if o.get("difference_vs_policy_rate_base_cost") is not None and o["difference_vs_policy_rate_base_cost"] < 0:
+            out.append(_finding("BELOW_POLICY_RATE", None, c["call_id"],
+                                f"after costs the rule earned {o['difference_vs_policy_rate_base_cost']} less than "
+                                "keeping the money at the policy rate", False))
+    return out
+
+
+# ----------------------------------------------------------------------------- support by COMMITTED evidence
+def _sibling(output: dict, path: str, leaf: str):
+    """Value of `leaf` next to `path` (e.g. the n_complete of the same horizon), or None."""
+    from .evidence import resolve
+    parent = path.rsplit(".", 1)[0] if "." in path else ""
+    try:
+        return resolve(output, f"{parent}.{leaf}" if parent else leaf)
+    except (KeyError, ValueError, IndexError):
+        return None
+
+
+def _supports(action: str, e: dict, c: dict) -> bool:
+    """Does committed evidence item `e` (from call `c`) support candidate `action`? Defined by the tool and the
+    value, never by a single field name chosen for one question."""
+    v, p, o = e["value"], e["path"], c["output"]
+    if isinstance(v, bool) or not isinstance(v, (int, float, str)):
+        return False
+    if action == "POTENTIAL_CATCH_UP_CANDIDATE" and c["tool"] == "run_backtest" and _strategy_type(c) == "sector_catchup" \
+            and p.startswith("catchup_study.horizons."):
+        n = _sibling(o, p, "n_complete") or 0
+        leaf = p.rsplit(".", 1)[-1]
+        return n >= MIN_COUNT and ((leaf == "hit_rate_outperformed_peers" and v > COIN_FLIP)
+                                   or (leaf == "median_relative_return" and v > 0))
+    if action == "TECHNICAL_REVERSAL_CANDIDATE":
+        if c["tool"] == "detect_reversal_events" and p.endswith("success_rate_5d"):
+            return (_sibling(o, p, "n_complete") or 0) >= MIN_COUNT and v > COIN_FLIP
+        if c["tool"] == "run_backtest" and _strategy_type(c) in ("technical_event", "variants") and p.endswith("win_rate"):
+            n = _sibling(o, p, "n_trades") if p.startswith("variants") else o.get("n_trades")
+            return (n or 0) >= MIN_COUNT and v > COIN_FLIP
+    if action == "FUNDAMENTAL_IMPROVEMENT_CANDIDATE" and c["tool"] == "calculate_fundamental_change" \
+            and p.endswith(".label") and v == "IMPROVING":
+        rows = _table_rows(o.get("quarters"))
+        return bool(rows) and _sibling(o, p, "period") == rows[-1].get("period")
+    return False
+
+
+SUPPORT_NEEDED = {
+    "POTENTIAL_CATCH_UP_CANDIDATE": "a committed catch-up hit rate above 50% (catchup_study.horizons.<h>."
+                                    "hit_rate_outperformed_peers of a sector_catchup backtest, enough events)",
+    "TECHNICAL_REVERSAL_CANDIDATE": "a committed reversal success rate or backtest win rate above 50% (enough events)",
+    "FUNDAMENTAL_IMPROVEMENT_CANDIDATE": "the committed label IMPROVING of the latest disclosed quarter",
+}
+
+
+def unsupported_candidates(evidence: dict, calls: dict) -> dict[str, list[dict]]:
+    """Candidates that the COMMITTED evidence does not support (doc section 25: the committed set is what
+    'actually justifies' the conclusion). A candidate needs at least one supporting committed value."""
+    out = {}
+    for action, need in SUPPORT_NEEDED.items():
+        if not any(_supports(action, e, calls[e["call_id"]]) for e in evidence.values() if e.get("call_id") in calls):
+            out[action] = [_finding("COMMITTED_EVIDENCE_DOES_NOT_SUPPORT", action, "",
+                                    f"the committed evidence has no value that supports {action}: commit {need}, or "
+                                    "conclude without a candidate label", True)]
+    return out
+
+
+def find_contradictions(calls: dict) -> dict:
+    """{'blocking': {candidate action: [findings]}, 'info': [findings]} for the session's calls."""
+    findings = _catch_up(calls) + _technical(calls) + _fundamental(calls) + _benchmarks(calls)
+    blocking: dict[str, list[dict]] = {}
+    for f in findings:
+        if f["blocking"]:
+            blocking.setdefault(f["action"], []).append(f)
+    return {"blocking": blocking, "info": [f for f in findings if not f["blocking"]]}

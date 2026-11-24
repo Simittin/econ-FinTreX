@@ -338,7 +338,7 @@ def get_macro_context(start: str | None = None, end: str | None = None, ticker: 
 
     def body(w):
         s, e = _dates(start, end, w)
-        m = _m(s, e)
+        m = _m(s, e, as_of=e)          # only what was PUBLISHED by the period end (e.g. CPI)
         if "cpi" in m["series"]:
             m["series"]["cpi"]["monthly"] = m["series"]["cpi"]["monthly"][-6:]
         if ticker:
@@ -374,6 +374,11 @@ def run_backtest(strategy: dict, start: str | None = None, end: str | None = Non
 
     def body(w):
         s, e = _dates(start, end, w)
+        if isinstance(strategy, dict) and strategy.get("type") == "variants":
+            from .strategies import validate_spec
+            from .variants import compare_variants
+            validate_spec(strategy)
+            return compare_variants(strategy["base"], s, e)
         res = backtest_strategy(strategy, s, e, int(walk_forward_folds or 0))
         trades = res.pop("trades")
         done = trades[trades["complete"]] if len(trades) else trades
@@ -441,8 +446,10 @@ def _describe() -> None:
                                         "improving-quarter rule. " + dates,
         "get_macro_context": "ticker: optional, adds the FX-vs-stock relationship; fx: 'usdtry' or 'eurtry'. " + dates,
         "run_backtest": f"strategy = {{'type': ..., ...}}; {specs}. For technical_event: {events} condition: one "
-                        f"name or names joined with '&' from {BASIC_CONDITIONS}. weekday uses the weekday pattern "
-                        "form. walk_forward_folds: same rule on N consecutive periods (0 = off). " + dates,
+                        f"name or names joined with '&' from {BASIC_CONDITIONS}; variant 'A'..'E' adds evidence "
+                        "layers (B sector, C fundamentals, D macro, E news). {'type': 'variants', 'base': "
+                        "{technical_event fields}} compares A-E with the same metrics. weekday uses the weekday "
+                        "pattern form. walk_forward_folds: same rule on N consecutive periods (0 = off). " + dates,
         "check_data_quality": "Run it on every analysis bundle before concluding. " + dates,
     }
     for name, text in extra.items():

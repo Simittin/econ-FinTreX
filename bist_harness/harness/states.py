@@ -40,7 +40,7 @@ STATE_TOOLS = {
 # commit_evidence is also allowed in RUN_BACKTEST: backtest results are evidence too (doc section 25, E7),
 # and they only exist after BUILD_EVIDENCE in the document's state order.
 STATE_ACTIONS = {
-    "SELECT_UNIVERSE": ["select_universe"],
+    "SELECT_UNIVERSE": ["select_universe", "plan_analysis"],
     "BUILD_EVIDENCE": ["commit_evidence"],
     "RUN_BACKTEST": ["commit_evidence"],
     "PREVIEW_STRATEGIES": ["preview_strategy"],
@@ -48,13 +48,20 @@ STATE_ACTIONS = {
     "HUMAN_REVIEW": ["review"],
     "LOG_AND_CLOSE": ["close"],
 }
-HARNESS_ACTIONS = ["advance", "select_universe", "commit_evidence", "preview_strategy", "conclude", "review",
-                   "close"]
+HARNESS_ACTIONS = ["advance", "select_universe", "plan_analysis", "commit_evidence", "preview_strategy", "conclude",
+                   "review", "close"]
+
+# Optional states the orchestrator may plan (doc section 20: the orchestrator "chooses the allowed next state").
+# With a plan, advance() goes to the next planned or mandatory state; the rest are skipped as "not in the plan".
+PLANNABLE = ["CALCULATE_TECHNICALS", "RUN_SECTOR_RELATIVE_ANALYSIS", "RUN_PATTERN_AND_REVERSAL_ANALYSIS",
+             "LOAD_FUNDAMENTALS", "LOAD_MACRO_CONTEXT", "LOAD_NEWS_AND_SPEECH_CONTEXT", "PREVIEW_STRATEGIES"]
 
 # States that can never be skipped. The others may be skipped with a written reason (a weekday question
-# does not need fundamentals). RUN_BACKTEST is skippable, but candidate actions need backtest evidence.
+# does not need fundamentals). RUN_BACKTEST is mandatory for every question and needs at least one
+# successful run_backtest call (team decision 2026-11-24, doc section 23: "must not skip mandatory
+# quality/backtest states"); candidate actions additionally need committed backtest evidence.
 MANDATORY = {"START", "SELECT_UNIVERSE", "LOAD_MARKET_DATA", "CHECK_DATA_QUALITY", "BUILD_EVIDENCE",
-             "RISK_GATE", "GENERATE_EXPLANATION", "HUMAN_REVIEW", "LOG_AND_CLOSE"}
+             "RUN_BACKTEST", "RISK_GATE", "GENERATE_EXPLANATION", "HUMAN_REVIEW", "LOG_AND_CLOSE"}
 
 # Finite action space (doc section 17).
 ACTIONS = ["HOLD", "WATCH", "INVESTIGATE", "POTENTIAL_CATCH_UP_CANDIDATE", "TECHNICAL_REVERSAL_CANDIDATE",
@@ -99,6 +106,7 @@ class HarnessConfig:
     human_review: bool = True
     max_conclusion_attempts: int = 3
     max_evidence_chars: int = 600
+    max_evidence_items: int = 6      # a conclusion rests on a few committed values (observed: 21 commits, ~20 turns)
 
     @classmethod
     def preset(cls, name: str) -> "HarnessConfig":

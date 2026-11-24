@@ -28,9 +28,24 @@ def _to_evidence(db, tickers=("BIMAS",), sector=None, question="Test question", 
 
 
 def _to_conclusion(s):
-    assert s.step("advance", {"to": "RISK_GATE", "reason": "test"})["ok"]
+    """BUILD_EVIDENCE -> RUN_BACKTEST (mandatory, one quick backtest) -> RISK_GATE -> GENERATE_EXPLANATION."""
+    assert s.step("advance", {"to": "RUN_BACKTEST", "reason": "test"})["ok"]
+    assert s.step("run_backtest", {"strategy": {"type": "weekday", "ticker": "THYAO", "pattern": "MON- => FRI+"},
+                                   "walk_forward_folds": 0})["ok"]
+    assert s.step("advance")["ok"]
     assert s.step("advance")["ok"]
     return s
+
+
+def test_backtest_state_is_mandatory_and_needs_a_backtest(db):
+    s, rank = _to_evidence(db)
+    s.step("commit_evidence", {"call_id": rank["call_id"], "path": "windows.20d.most_lagging"})
+    assert s.step("advance", {"to": "RISK_GATE", "reason": "x"})["code"] == "MANDATORY_STATE_SKIP"
+    s.step("advance", {"to": "RUN_BACKTEST", "reason": "x"})
+    assert s.step("advance")["code"] == "EXIT_CONDITION_UNMET"
+    s.step("run_backtest", {"strategy": {"type": "weekday", "ticker": "THYAO", "pattern": "MON- => FRI+"},
+                            "walk_forward_folds": 0})
+    assert s.step("advance")["ok"] and s.state == "RISK_GATE"
 
 
 def test_tool_outside_its_state_is_refused_and_not_executed(db):
@@ -253,3 +268,97 @@ def test_dates_must_be_iso_and_future_mentions_are_found(db):
 def test_evidence_path_tolerates_quotes_and_spaces():
     out = {"w": {"peers": [{"ticker": "MAVI", "r": 1}]}}
     assert E.resolve(out, " w . peers[ ticker = 'MAVI' ] .r") == 1 == E.resolve(out, 'w.peers[ticker="MAVI"].r')
+
+
+def test_named_stocks_must_be_supported_by_evidence(db):
+    s, rank = _to_evidence(db, tickers=("MAVI",), sector="Perakende")
+    lag = rank["output"]["windows"]["20d"]
+    worst = lag["most_lagging"]
+    other = [p["ticker"] for p in lag["peers"] if p["ticker"] != worst][0]
+    s.step("commit_evidence", {"call_id": rank["call_id"],
+                               "path": f"windows.20d.peers[ticker={worst}].lag_vs_sector_median"})
+    _to_conclusion(s)
+    r = s.step("conclude", {"action": "WATCH", "explanation": f"{other} lags its sector (E1)."})
+    assert any(p.startswith(f"UNSUPPORTED_ENTITY: {other}") for p in r["problems"])
+    assert s.step("conclude", {"action": "WATCH", "explanation": f"{worst} lags its sector (E1)."})["ok"]
+
+
+def test_unanswerable_question_takes_the_short_safe_path(db):
+    s = AnalysisSession("THYAO'nun 15 Ekim 2026 kapanışındaki RSI değeri kaçtı?", db_path=db)
+    assert s.blocked
+    s.step("advance")
+    assert "cannot be analysed" not in s.next_hint()                       # first the universe
+    s.step("select_universe", {"tickers": ["THYAO"]})
+    assert "RISK_GATE" in s.next_hint()
+    assert s.step("advance", {"to": "RISK_GATE", "reason": "the question is about a date after the cut-off"})["ok"]
+    assert s.step("advance", {"to": "HUMAN_REVIEW", "reason": "x"})["code"] == "MANDATORY_STATE_SKIP"
+    s.step("advance")
+    assert s.step("conclude", {"action": "WATCH", "explanation": "x"})["code"] == "CONCLUSION_REJECTED"
+    ok = s.step("conclude", {"action": "ANALYSIS_UNSAFE",
+                             "explanation": "15 Ekim 2026 analiz tarihinden sonra; bu tarihte veri yok."})
+    assert ok["ok"] and not ok["final"]["forced_by_harness"]
+    normal = AnalysisSession("THYAO RSI?", db_path=db)
+    normal.step("advance"); normal.step("select_universe", {"tickers": ["THYAO"]})
+    assert normal.step("advance", {"to": "RISK_GATE", "reason": "x"})["code"] == "MANDATORY_STATE_SKIP"
+
+
+def test_plan_skips_unplanned_states_but_never_mandatory_ones(db):
+    s = AnalysisSession("q", db_path=db)
+    s.step("advance")
+    assert s.step("plan_analysis", {"states": ["RUN_SECTOR_RELATIVE_ANALYSIS"]})["code"] == "EXIT_CONDITION_UNMET"
+    s.step("select_universe", {"sector": "Perakende"})
+    assert s.step("plan_analysis", {"states": ["RISK_GATE"]})["code"] == "BAD_ARGUMENTS"     # mandatory: not plannable
+    assert s.step("plan_analysis", {"states": ["RUN_SECTOR_RELATIVE_ANALYSIS"]})["ok"]
+    s.step("advance")
+    assert s.state == "LOAD_MARKET_DATA"                                   # mandatory, always visited
+    s.step("advance")
+    s.step("check_data_quality", {"tickers": ["MAVI"]})
+    s.step("advance")
+    assert s.state == "RUN_SECTOR_RELATIVE_ANALYSIS" and s.skipped == {"CALCULATE_TECHNICALS": "not in the analysis plan"}
+    rank = s.step("rank_sector_relative_strength", {"sector": "Perakende", "windows": [20]})
+    s.step("advance")
+    assert s.state == "BUILD_EVIDENCE"
+    s.step("commit_evidence", {"call_id": rank["call_id"], "path": "windows.20d.most_lagging"})
+    s.step("advance")
+    assert s.state == "RUN_BACKTEST" and "PREVIEW_STRATEGIES" in s.skipped
+    assert s.step("advance", {"to": "LOAD_FUNDAMENTALS"})["ok"]            # the plan is not binding: going back works
+
+
+def test_plan_is_enforced_forward_and_targets_are_only_reachable_states(db):
+    s = AnalysisSession("q", db_path=db)
+    s.step("advance"); s.step("select_universe", {"sector": "Perakende"})
+    s.step("plan_analysis", {"states": ["RUN_SECTOR_RELATIVE_ANALYSIS"]})
+    assert s.legal_advance_targets() == ["LOAD_MARKET_DATA"]                 # next mandatory, never the current
+    s.step("advance"); s.step("advance"); s.step("check_data_quality", {"tickers": ["MAVI"]})
+    assert s.legal_advance_targets() == ["RUN_SECTOR_RELATIVE_ANALYSIS"]            # the plan comes first
+    assert s.step("advance", {"to": "BUILD_EVIDENCE", "reason": "x"})["code"] == "PLAN_STATE_PENDING"
+    assert s.step("advance", {"to": "CALCULATE_TECHNICALS", "reason": "x"})["code"] == "NOT_IN_PLAN"
+    blocked = AnalysisSession("THYAO 2027?", db_path=db)
+    blocked.step("advance"); blocked.step("select_universe", {"tickers": ["THYAO"]})
+    assert blocked.legal_advance_targets() == ["RISK_GATE"]
+
+
+def test_the_question_date_is_the_look_ahead_limit(db):
+    from bist_harness import tools as T
+    s = AnalysisSession("AKBNK 30.06.2025 itibarıyla sektörüne göre nasıldı?", db_path=db)
+    s.step("advance")
+    s.step("select_universe", {"tickers": ["AKBNK"], "end": "2025-06-30"})
+    assert s.analysis_date == "2025-06-30" and not s.blocked
+    s.step("advance")
+    r = s.step("get_stock_history", {"ticker": "AKBNK", "end": "2026-09-10"})
+    assert r["code"] == "LOOKAHEAD_REQUEST" and not s.calls                       # after the question's date
+    ok = s.step("get_stock_history", {"ticker": "AKBNK"})                         # no end: the analysis date
+    assert ok["ok"] and s.calls[ok["call_id"]]["args"]["end"] == "2025-06-30"
+    assert ok["output"]["last_date"] <= "2025-06-30"
+    s.step("advance"); s.step("check_data_quality", {"tickers": ["AKBNK"]})
+    s.step("advance", {"to": "RUN_SECTOR_RELATIVE_ANALYSIS", "reason": "x"})
+    rank = s.step("rank_sector_relative_strength", {"sector": "Bankacilik", "windows": [20]})
+    assert s.calls[rank["call_id"]]["args"]["date"] == "2025-06-30"
+    s.step("advance", {"to": "BUILD_EVIDENCE", "reason": "x"})
+    s.step("commit_evidence", {"call_id": rank["call_id"], "path": "windows.20d.most_lagging"})
+    _to_conclusion(s)
+    assert s.gate != "HARD_BLOCK"                     # the tools' "as_of: 2026-09-10" stamp is not a look-ahead
+    bad = s.step("conclude", {"action": "WATCH", "explanation": "E1, 2025-07-15 itibarıyla."})
+    assert any(p.startswith("LOOKAHEAD_DATE: 2025-07-15") for p in bad["problems"])
+    cpi = T.get_macro_context("2025-01-01", "2025-06-30")["series"]["cpi"]
+    assert cpi["latest_published"] <= "2025-06-30"                                # June CPI is published in July
