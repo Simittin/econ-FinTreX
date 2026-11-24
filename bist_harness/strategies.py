@@ -17,6 +17,7 @@ from .data import get_close_panel, get_index_history, get_stock_history
 from .events import EVENT_FAMILIES, condition_query, detect_reversal_events
 from .patterns import _parse
 from .sector import catchup_events, resolve_group
+from .variants import VARIANTS, filter_signals
 
 
 def _technical_signals(spec, start, end) -> pd.DataFrame:
@@ -69,7 +70,8 @@ def _weekday_signals(spec, start, end) -> tuple[pd.DataFrame, int]:
 
 STRATEGY_TYPES = {
     "technical_event": {"required": ["tickers", "event"], "optional": {"condition": None, "hold": 5,
-                                                                         "episodes_only": True}},
+                                                                         "episodes_only": True, "variant": "A"}},
+    "variants": {"required": ["base"], "optional": {}},
     "sector_catchup": {"required": ["sector | tickers"], "optional": {"window": 20, "lag_threshold": -0.05,
                                                                        "hold": 10, "require_strong_sector": True,
                                                                        "only_worst": True, "episode_gap": 10}},
@@ -92,6 +94,14 @@ def validate_spec(spec: dict) -> None:
         if spec["event"] not in EVENT_FAMILIES:
             raise ValueError(f"unknown event '{spec['event']}'. Allowed: {sorted(EVENT_FAMILIES)}")
         condition_query(spec.get("condition"))
+        if spec.get("variant", "A") not in VARIANTS:
+            raise ValueError(f"unknown variant '{spec.get('variant')}'. Allowed: {VARIANTS} (doc section 29)")
+    elif kind == "variants":
+        base = spec["base"]
+        if not isinstance(base, dict):
+            raise ValueError("variants needs base = a technical_event spec, e.g. {'tickers': ['ASELS'], "
+                             "'event': 'BB_LOWER_TOUCH', 'condition': 'RSI_LOCAL_LOW', 'hold': 5}")
+        validate_spec({**{k: v for k, v in base.items() if k != "variant"}, "type": "technical_event"})
     elif kind == "sector_catchup":
         resolve_group(spec.get("sector"), spec.get("tickers"))
     else:
@@ -108,8 +118,14 @@ def strategy_signals(spec: dict, start, end) -> tuple[pd.DataFrame, int, list[st
     """(signals [date, ticker], holding days, strategy universe). Signals at t use data <= t only."""
     validate_spec(spec)
     kind = spec["type"]
+    if kind == "variants":
+        raise ValueError("'variants' compares A-E; run it through run_backtest (variants.compare_variants)")
     if kind == "technical_event":
-        return _technical_signals(spec, start, end), spec.get("hold", 5), [t.upper() for t in spec["tickers"]]
+        sig = _technical_signals(spec, start, end)
+        v = spec.get("variant", "A")
+        if v != "A":
+            sig, _ = filter_signals(sig, EVENT_FAMILIES[spec["event"]], v)
+        return sig, spec.get("hold", 5), [t.upper() for t in spec["tickers"]]
     if kind == "sector_catchup":
         return _catchup_signals(spec, start, end), spec.get("hold", 10), \
             resolve_group(spec.get("sector"), spec.get("tickers"))[1]

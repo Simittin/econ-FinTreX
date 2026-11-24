@@ -30,6 +30,14 @@ def render(final: dict) -> str:
         for k in ("hard_blocks", "unsafe", "investigate", "warnings"):
             for d in gate.get(k, [])[:5]:
                 lines.append(f"  [{k}] {d}")
+        con = gate.get("contradictions") or {}
+        if con:
+            lines += ["", "Contradictions found by the orchestrator:"]
+            for action, items in (con.get("blocked_candidates") or {}).items():
+                for d in items:
+                    lines.append(f"  [not allowed: {action}] {d}")
+            for d in con.get("for_the_reviewer", []):
+                lines.append(f"  [note] {d}")
     lines += ["", final.get("disclaimer", ""), "=" * 78]
     return "\n".join(lines)
 

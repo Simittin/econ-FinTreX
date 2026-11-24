@@ -101,9 +101,10 @@ def _dates_in(text: str) -> list[str]:
     return out
 
 
-def future_mentions(text: str) -> list[str]:
-    """Anything in free text that points after AS_OF: a date, a month ('Ekim 2026'), a quarter or a year."""
-    as_of = config.AS_OF
+def future_mentions(text: str, as_of: str | None = None) -> list[str]:
+    """Anything in free text that points after `as_of` (default AS_OF): a date, a month ('Ekim 2026'), a quarter
+    or a year."""
+    as_of = as_of or config.AS_OF
     found = [d for d in _dates_in(text) if d > as_of]
     found += [f"{m} {y}" for m, y in _MONTH_YEAR.findall(text) if f"{y}-{MONTHS[m.lower()]:02d}" > as_of[:7]]
     for y, q in _PERIOD.findall(text):
@@ -194,34 +195,83 @@ def number_supported(token: str, allowed: list[float]) -> bool:
     return False
 
 
+_TICKER = re.compile(r"\b[A-ZÇĞİÖŞÜ]{4,6}\b")
+
+
+def check_entities(text: str, known: set[str], support_texts: list[str]) -> list[str]:
+    """Every known stock code named in the explanation must be supported: it appears in a committed evidence
+    value or path, is the single subject (`ticker`) of a call behind the evidence, or is in the question.
+    A list of tickers passed to a call does NOT support a claim about one of them (otherwise 'SOKM lags',
+    when the evidence is about MAVI, would pass)."""
+    haystack = " ".join(support_texts).upper()
+    bad = [t for t in sorted(set(_TICKER.findall(text)) & known) if not re.search(rf"\b{t}\b", haystack)]
+    if not bad:
+        return []
+    allowed = sorted(t for t in known if re.search(rf"\b{t}\b", haystack))
+    return [f"UNSUPPORTED_ENTITY: {t} is not in the committed evidence or the question; do not name it. Stocks you "
+            f"may name: {allowed or 'none'}" for t in bad]
+
+
 def check_explanation(text: str, allowed_numbers: list[float], allowed_dates: set[str],
-                      evidence_ids: set[str]) -> list[str]:
-    """Problems that make an explanation unacceptable (empty list = OK)."""
+                      evidence_ids: set[str], require_citation: bool = True,
+                      quoted_future: set[str] | frozenset = frozenset(), as_of: str | None = None) -> list[str]:
+    """Problems that make an explanation unacceptable (empty list = OK).
+
+    as_of = the analysis date of the question (default: the data cut-off AS_OF).
+    require_citation=False and quoted_future are only used for an ANALYSIS_UNSAFE conclusion of a question
+    that is unanswerable from the start: it may have no evidence, and it may quote the future date the
+    question asked about (quoting it is not using information from after the analysis date)."""
+    as_of = as_of or config.AS_OF
     problems = []
     cited = set(re.findall(r"\bE\d+\b", text))
-    if not cited:
+    if not cited and require_citation:
         problems.append("NO_EVIDENCE_CITED: cite the committed evidence ids you rely on (E1, E2, ...)")
     unknown = sorted(cited - evidence_ids)
     if unknown:
         problems.append(f"UNKNOWN_EVIDENCE_ID: {unknown} were not committed")
     for d in _dates_in(text):
-        if d > config.AS_OF:
-            problems.append(f"LOOKAHEAD_DATE: {d} is after the analysis date {config.AS_OF}")
+        if d > as_of:
+            if d not in quoted_future:
+                problems.append(f"LOOKAHEAD_DATE: {d} is after the analysis date {as_of}")
         elif d not in allowed_dates:
             problems.append(f"UNSUPPORTED_DATE: {d} is not in the committed evidence or the question")
     allowed_years = {str(int(a)) for a in allowed_numbers if a == int(a)}
-    for m in future_mentions(text):
-        if not re.match(r"^\d{4}-\d{2}-\d{2}$", m):              # exact dates are reported above
-            problems.append(f"LOOKAHEAD_DATE: '{m}' is after the analysis date {config.AS_OF}")
-    for tok in _tokens(text):
+    for m in future_mentions(text, as_of):
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", m) and m not in quoted_future:   # exact dates: see above
+            problems.append(f"LOOKAHEAD_DATE: '{m}' is after the analysis date {as_of}")
+    quoted_years = {q[:4] for q in quoted_future if re.match(r"^\d{4}", q)} | \
+        {q for q in quoted_future if re.fullmatch(r"\d{4}", q)}
+    quoted_text = " ".join(quoted_future)
+    for tok in _tokens(text + " "):
         if _YEAR.match(tok):
-            if tok <= config.AS_OF[:4] and tok not in allowed_years and tok != config.AS_OF[:4]:
+            if tok <= as_of[:4] and tok not in allowed_years and tok != as_of[:4]:
                 problems.append(f"UNSUPPORTED_NUMBER: {tok}")
             continue
+        if quoted_future and (tok in quoted_years or re.search(rf"\b{re.escape(tok)}\b", quoted_text)):
+            continue                                              # part of the quoted future date
         if not number_supported(tok, allowed_numbers):
             problems.append(f"UNSUPPORTED_NUMBER: {tok} is not in the committed evidence (tools calculate; "
                             "do not derive or round differently)")
     return problems
+
+
+def describe(tool: str, args: dict, path: str) -> str:
+    """Readable meaning of an evidence item, built by the harness from the call and the path, e.g.
+    'rank_sector_relative_strength(sector=Perakende): windows / 20d / peers / MAVI / lag vs sector median'.
+    At conclusion time the model sees what each value is, not only a number and a path."""
+    who = {k: v for k, v in args.items() if k in ("ticker", "tickers", "sector", "event", "pattern", "index")}
+    strat = args.get("strategy")
+    if isinstance(strat, dict):
+        who.update({k: strat[k] for k in ("type", "sector", "tickers", "ticker", "event", "pattern") if k in strat})
+    segs = []
+    for key, sel in _SEG.findall(path):
+        key, sel = key.strip(), sel.strip()
+        if key:
+            segs.append(key.replace("_", " "))
+        elif sel:
+            segs.append(sel.split("=", 1)[1].strip().strip("'\"") if "=" in sel else f"#{sel}")
+    head = ", ".join(f"{k}={v}" for k, v in who.items())
+    return f"{tool}({head}): " + " / ".join(segs)
 
 
 def compact(value, limit: int) -> str | None:

@@ -135,11 +135,13 @@ class Store:
         return [dict(r) for r in self.db.execute("SELECT * FROM steps WHERE session_id = ? ORDER BY seq", (sid,))]
 
     def past_cases(self, tickers: list[str], exclude: str, limit: int = 3) -> list[dict]:
-        """Episodic memory: earlier CLOSED analyses of the same tickers, newest first."""
+        """Episodic memory: earlier closed AND reviewed analyses of the same tickers (state -> action -> human
+        decision), newest first. Aborted or unreviewed runs carry no human judgement and are left out."""
         out = []
         rows = self.db.execute("SELECT id, created_at, question, universe, action, gate, review_decision, "
                                "review_action, review_reason FROM sessions WHERE closed_at IS NOT NULL AND id != ? "
-                               "ORDER BY created_at DESC", (exclude,))
+                               "AND review_decision IN ('ACCEPT', 'MODIFY', 'REJECT') ORDER BY created_at DESC",
+                               (exclude,))
         for r in rows:
             uni = json.loads(r["universe"] or "{}")
             if set(uni.get("tickers", [])) & set(tickers):

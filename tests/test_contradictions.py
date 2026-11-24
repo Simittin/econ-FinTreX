@@ -1,0 +1,168 @@
+"""Orchestrator contradiction detection (doc section 20): every rule blocks when contradicted and allows when
+supported; a contradicting call cannot be hidden by not committing it; notes never block."""
+import pytest
+
+from bist_harness.harness import AnalysisSession
+from bist_harness.harness.contradictions import find_contradictions
+
+CU, TR, FU = "POTENTIAL_CATCH_UP_CANDIDATE", "TECHNICAL_REVERSAL_CANDIDATE", "FUNDAMENTAL_IMPROVEMENT_CANDIDATE"
+
+
+def call(cid, tool, output, args=None):
+    return {"call_id": cid, "tool": tool, "status": "ok", "args": args or {}, "output": output, "state": "X"}
+
+
+def rank(strong=True, laggard=True):
+    return {"windows": {"20d": {"sector_strong": strong, "peers": [{"ticker": "A", "is_laggard": laggard},
+                                                                   {"ticker": "B", "is_laggard": False}]}}}
+
+
+def catchup_bt(hit=0.6, n=20, hold=10, xu=0.1, pr=0.1):
+    return {"spec": {"type": "sector_catchup"}, "hold_days": hold, "n_trades": n,
+            "benchmark_difference_vs_xu100_base_cost": xu, "difference_vs_policy_rate_base_cost": pr,
+            "catchup_study": {"horizons": {f"{hold}d": {"n_complete": n, "hit_rate_outperformed_peers": hit}}},
+            "scenarios": {"base": {}}}
+
+
+def tech_bt(win=0.6, avg=0.01, n=20):
+    return {"spec": {"type": "technical_event"}, "n_trades": n, "scenarios": {"base": {"win_rate": win,
+                                                                                       "avg_trade_net_return": avg}}}
+
+
+def events(rate=0.6, n=12, strength=0.01):
+    return {"event": "BB_LOWER_TOUCH", "conditions": {"ALL": {"n_complete": n, "success_rate_5d": rate,
+                                                              "mean_strength_5d": strength}}}
+
+
+def fund(label="IMPROVING", mean=0.01):
+    return {"quarters": {"columns": ["period", "label"], "rows": [["2026/Q1", "NOT_IMPROVING"], ["2026/Q2", label]]},
+            "group_comparison": {"IMPROVING": {"abn_vs_xu100_5d": {"n": 3, "mean": mean}}}}
+
+
+def blocking(calls):
+    return {a: [f["rule"] for f in fs] for a, fs in find_contradictions(calls)["blocking"].items()}
+
+
+def test_catch_up_supported_and_each_contradiction():
+    ok = {"C1": call("C1", "rank_sector_relative_strength", rank()), "C2": call("C2", "run_backtest", catchup_bt())}
+    assert CU not in blocking(ok)
+    assert blocking({**ok, "C2": call("C2", "run_backtest", catchup_bt(hit=0.48))})[CU] == ["CATCHUP_NOT_SUPPORTED"]
+    assert blocking({**ok, "C2": call("C2", "run_backtest", catchup_bt(n=3))})[CU] == ["CATCHUP_NOT_SUPPORTED"]
+    assert blocking({**ok, "C1": call("C1", "rank_sector_relative_strength", rank(strong=False))})[CU] == \
+        ["NO_LAGGARD_IN_STRONG_SECTOR"]
+    weekday_only = {"C1": ok["C1"], "C2": call("C2", "run_backtest", {"spec": {"type": "weekday"}, "n_trades": 30})}
+    assert blocking(weekday_only)[CU] == ["NO_CATCHUP_VERIFICATION"]               # wrong kind of verification
+    two = {**ok, "C3": call("C3", "run_backtest", catchup_bt(hit=0.4))}
+    assert CU not in blocking(two)                                                    # one supporting test suffices
+
+
+def test_technical_reversal_rules():
+    ok = {"C1": call("C1", "detect_reversal_events", events()), "C2": call("C2", "run_backtest", tech_bt())}
+    assert TR not in blocking(ok)
+    assert blocking({**ok, "C1": call("C1", "detect_reversal_events", events(rate=0.45))})[TR] == \
+        ["REVERSAL_HISTORY_WEAK"]
+    assert blocking({**ok, "C1": call("C1", "detect_reversal_events", events(strength=-0.01))})[TR] == \
+        ["REVERSAL_HISTORY_WEAK"]
+    assert blocking({**ok, "C2": call("C2", "run_backtest", tech_bt(avg=-0.002))})[TR] == \
+        ["REVERSAL_BACKTEST_NOT_SUPPORTED"]
+    variants = {"variants": [{"variant": "A", "n_trades": 30, "win_rate": 0.55, "cumulative_return": 0.1},
+                             {"variant": "C", "n_trades": 1, "win_rate": 1.0, "cumulative_return": 0.2}]}
+    assert TR not in blocking({**ok, "C2": call("C2", "run_backtest", variants)})
+    variants["variants"][0]["win_rate"] = 0.45                                        # only a 1-trade variant wins
+    assert blocking({**ok, "C2": call("C2", "run_backtest", variants)})[TR] == ["REVERSAL_BACKTEST_NOT_SUPPORTED"]
+
+
+def test_fundamental_rules_and_notes_never_block():
+    ok = {"C1": call("C1", "calculate_fundamental_change", fund())}
+    assert FU not in blocking(ok)
+    assert blocking({"C1": call("C1", "calculate_fundamental_change", fund(label="UNDETERMINED"))})[FU] == \
+        ["LATEST_QUARTER_NOT_IMPROVING"]
+    notes = find_contradictions({"C1": call("C1", "calculate_fundamental_change", fund(mean=-0.02)),
+                                 "C2": call("C2", "run_backtest", catchup_bt(xu=-0.3, pr=-0.5))})
+    assert {f["rule"] for f in notes["info"]} == {"IMPROVEMENT_NOT_REWARDED", "UNDERPERFORMED_XU100",
+                                                  "BELOW_POLICY_RATE"}
+    assert FU not in notes["blocking"]
+
+
+def _session_with(tmp_path, calls, evidence_tools):
+    s = AnalysisSession("q", db_path=tmp_path / "c.db")
+    s.calls = calls
+    s.evidence = {f"E{i + 1}": {"tool": t, "call_id": "", "path": "", "value": 0, "args": {}, "label": "",
+                                "meaning": ""} for i, t in enumerate(evidence_tools)}
+    s.gate = "PASS"
+    return s
+
+
+def test_a_contradiction_cannot_be_hidden_by_not_committing_it(tmp_path):
+    calls = {"C1": call("C1", "rank_sector_relative_strength", rank()),
+             "C2": call("C2", "run_backtest", catchup_bt(hit=0.42))}
+    s = _session_with(tmp_path, calls, ["rank_sector_relative_strength", "run_backtest"])
+    assert CU not in s.legal_actions()
+    s.state = "GENERATE_EXPLANATION"
+    r = s.step("conclude", {"action": CU, "explanation": "x"})
+    assert any(p.startswith("CONTRADICTION: CATCHUP_NOT_SUPPORTED") for p in r["problems"])
+    assert "not possible: CATCHUP_NOT_SUPPORTED" in s.next_hint()
+
+
+def test_real_catch_up_session_is_consistent_with_its_tool_outputs(tmp_path):
+    s = AnalysisSession("Perakende?", db_path=tmp_path / "r.db")
+    s.step("advance"); s.step("select_universe", {"sector": "Perakende"}); s.step("advance"); s.step("advance")
+    s.step("check_data_quality", {"tickers": ["MAVI"]})
+    s.step("advance", {"to": "RUN_SECTOR_RELATIVE_ANALYSIS", "reason": "x"})
+    r = s.step("rank_sector_relative_strength", {"sector": "Perakende", "windows": [20]})
+    s.step("advance", {"to": "BUILD_EVIDENCE", "reason": "x"})
+    s.step("commit_evidence", {"call_id": r["call_id"], "path": "windows.20d.most_lagging"})
+    s.step("advance", {"to": "RUN_BACKTEST", "reason": "x"})
+    bt = s.step("run_backtest", {"strategy": {"type": "sector_catchup", "sector": "Perakende", "hold": 10},
+                                 "walk_forward_folds": 0})
+    s.step("commit_evidence", {"call_id": bt["call_id"],
+                               "path": "catchup_study.horizons.10d.hit_rate_outperformed_peers"})
+    s.step("advance")
+    st = bt["output"]["catchup_study"]["horizons"]["10d"]
+    w = r["output"]["windows"]["20d"]
+    supported = st["hit_rate_outperformed_peers"] > 0.5 and st["n_complete"] >= 5 and w["sector_strong"] and \
+        any(p["is_laggard"] for p in w["peers"])
+    assert (CU in s.legal_actions()) == supported
+    if not supported:
+        assert CU in s.gate_report["contradictions"]["blocked_candidates"]
+
+
+def test_a_forced_conclusion_is_never_a_training_example(tmp_path):
+    from bist_harness.harness.agent import auto_review, run_agent
+    from tests.test_agent import GOOD, Scripted
+    bad = [("conclude", {"action": "WATCH", "explanation": "E1 ve 99,99 puan."})] * 3
+    out = run_agent("Perakende?", Scripted(GOOD[:-1] + bad), db_path=tmp_path / "t.db", review_fn=auto_review(),
+                    verbose=False)
+    concl = [t for t in out["transcript"] if t["call"] and t["call"]["name"] == "conclude"]
+    assert [t["code"] for t in concl] == ["CONCLUSION_REJECTED", "CONCLUSION_REJECTED", "FORCED_BY_HARNESS"]
+    assert not any(t["train_ok"] for t in concl)
+
+
+def test_committed_evidence_must_support_the_candidate(tmp_path):
+    calls = {"C1": call("C1", "rank_sector_relative_strength", rank()),
+             "C2": call("C2", "run_backtest", {**catchup_bt(hit=0.6), "catchup_study": {"horizons": {
+                 "10d": {"n_complete": 20, "hit_rate_outperformed_peers": 0.6},
+                 "20d": {"n_complete": 20, "hit_rate_outperformed_peers": 0.48}}}})}
+    ev = lambda path, value: {"tool": "run_backtest", "call_id": "C2", "path": path, "value": value, "args": {},
+                              "label": "", "meaning": ""}
+    s = _session_with(tmp_path, calls, ["rank_sector_relative_strength"])
+    s.evidence["E2"] = ev("catchup_study.horizons.20d.hit_rate_outperformed_peers", 0.48)   # the observed mistake
+    assert CU not in s.legal_actions()
+    assert "COMMITTED_EVIDENCE_DOES_NOT_SUPPORT" in [f["rule"] for f in s.contradictions()["blocking"][CU]]
+    s.evidence["E3"] = ev("catchup_study.horizons.10d.hit_rate_outperformed_peers", 0.6)
+    assert CU in s.legal_actions()
+    s.evidence["E3"]["value"] = s.evidence["E3"]["value"]
+    calls["C2"]["output"]["catchup_study"]["horizons"]["10d"]["n_complete"] = 3            # too few events
+    assert CU not in s.legal_actions()
+
+
+def test_fundamental_support_must_be_the_latest_quarter(tmp_path):
+    calls = {"C1": call("C1", "calculate_fundamental_change", {"quarters": {"columns": ["period", "label"], "rows": [
+        ["2026/Q1", "IMPROVING"], ["2026/Q2", "IMPROVING"]]}})}
+    s = _session_with(tmp_path, calls, [])
+    old = {"tool": "calculate_fundamental_change", "call_id": "C1", "path": "quarters[period=2026/Q1].label",
+           "value": "IMPROVING", "args": {}, "label": "", "meaning": ""}
+    s.evidence = {"E1": old, "E2": {**old, "tool": "run_backtest"}}
+    assert FU not in s.legal_actions()                                       # an older quarter does not count
+    s.evidence["E1"] = {**old, "path": "quarters[period=2026/Q2].label"}
+    assert FU in s.legal_actions()
