@@ -71,13 +71,16 @@ STRATEGY_TYPES = {
     "technical_event": {"required": ["tickers", "event"], "optional": {"condition": None, "hold": 5,
                                                                          "episodes_only": True}},
     "sector_catchup": {"required": ["sector | tickers"], "optional": {"window": 20, "lag_threshold": -0.05,
-                                                                       "hold": 10, "require_strong_sector": True}},
+                                                                       "hold": 10, "require_strong_sector": True,
+                                                                       "only_worst": True, "episode_gap": 10}},
     "weekday": {"required": ["ticker", "pattern"], "optional": {}},
 }
 
 
-def strategy_signals(spec: dict, start, end) -> tuple[pd.DataFrame, int, list[str]]:
-    """(signals [date, ticker], holding days, strategy universe). Signals at t use data <= t only."""
+def validate_spec(spec: dict) -> None:
+    """Raise ValueError (with the allowed values) unless `spec` is a valid strategy definition. Cheap: no data."""
+    if not isinstance(spec, dict):
+        raise ValueError("strategy must be an object like {'type': 'technical_event', ...}")
     kind = spec.get("type")
     if kind not in STRATEGY_TYPES:
         raise ValueError(f"Unknown strategy type '{kind}'. Allowed: {sorted(STRATEGY_TYPES)}")
@@ -85,6 +88,26 @@ def strategy_signals(spec: dict, start, end) -> tuple[pd.DataFrame, int, list[st
                if not any(spec.get(k) for k in f.split(" | "))]
     if missing:
         raise ValueError(f"strategy '{kind}' needs {missing}; optional (default): {STRATEGY_TYPES[kind]['optional']}")
+    if kind == "technical_event":
+        if spec["event"] not in EVENT_FAMILIES:
+            raise ValueError(f"unknown event '{spec['event']}'. Allowed: {sorted(EVENT_FAMILIES)}")
+        condition_query(spec.get("condition"))
+    elif kind == "sector_catchup":
+        resolve_group(spec.get("sector"), spec.get("tickers"))
+    else:
+        if _parse(spec["pattern"])[0] != "weekday":
+            raise ValueError("weekday strategy needs a weekday-anchored pattern, e.g. 'MON-,TUE- => THU+'")
+    unknown = set(spec) - {"type", "name", *STRATEGY_TYPES[kind]["optional"],
+                           *[k for f in STRATEGY_TYPES[kind]["required"] for k in f.split(" | ")]}
+    if unknown:
+        raise ValueError(f"unknown field(s) {sorted(unknown)} for '{kind}'; required "
+                         f"{STRATEGY_TYPES[kind]['required']}, optional {STRATEGY_TYPES[kind]['optional']}")
+
+
+def strategy_signals(spec: dict, start, end) -> tuple[pd.DataFrame, int, list[str]]:
+    """(signals [date, ticker], holding days, strategy universe). Signals at t use data <= t only."""
+    validate_spec(spec)
+    kind = spec["type"]
     if kind == "technical_event":
         return _technical_signals(spec, start, end), spec.get("hold", 5), [t.upper() for t in spec["tickers"]]
     if kind == "sector_catchup":

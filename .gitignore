@@ -5,3 +5,6 @@ __pycache__/
 
 # secrets (API keys) - never commit
 .env
+
+# harness decision log (SQLite, local runs)
+runs/
