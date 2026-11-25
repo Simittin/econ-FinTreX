@@ -362,3 +362,15 @@ def test_the_question_date_is_the_look_ahead_limit(db):
     assert any(p.startswith("LOOKAHEAD_DATE: 2025-07-15") for p in bad["problems"])
     cpi = T.get_macro_context("2025-01-01", "2025-06-30")["series"]["cpi"]
     assert cpi["latest_published"] <= "2025-06-30"                                # June CPI is published in July
+
+
+def test_scaled_numbers_are_checked_at_their_precision():
+    """Observed: 651157000 written as '651,16 milyon' was rejected as unsupported. A scale word divides the
+    value; the written precision still applies, so '652 milyon' or a bare '651.16' are not accepted."""
+    from bist_harness.harness.evidence import _tokens, number_supported
+    v = [651157000.0]
+    assert number_supported("651,16 milyon", v) and number_supported("651 milyon", v)
+    assert number_supported("0,65 milyar", v) and number_supported("651.157 bin", v)
+    assert not number_supported("652 milyon", v) and not number_supported("651.16", v)
+    assert not number_supported("65,1 milyon", v)
+    assert _tokens("651,16 milyon TL, 5 binde, 7 milyonluk") == ["651,16 milyon", "5", "7"]

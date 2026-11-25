@@ -88,7 +88,12 @@ _MONTH_YEAR = re.compile(rf"\b({_M}){_SUFFIX}\s+(\d{{4}})\b", re.IGNORECASE)    
 _PERIOD = re.compile(r"\b(\d{4})\s*/?\s*(?:Q|Ç)\s*([1-4])\b", re.IGNORECASE)
 _IDS = re.compile(r"\b[EC]\d+\b")
 _LIST_MARK = re.compile(r"(?m)^\s*\d+[.)]\s")
-_NUM = re.compile(r"(?<![\w.,])[-+−]?\d+(?:[.,]\d+)*(?:\s?%)?")
+# Number scale words, like the month names above: 651.157.000 may be written '651,16 milyon'.
+SCALES = {"bin": 1e3, "thousand": 1e3, "milyon": 1e6, "million": 1e6, "mn": 1e6, "milyar": 1e9, "billion": 1e9,
+          "mlr": 1e9, "bn": 1e9, "trilyon": 1e12, "trillion": 1e12}
+_S = "|".join(sorted(SCALES, key=len, reverse=True))
+_NUM = re.compile(rf"(?<![\w.,])[-+−]?\d+(?:[.,]\d+)*(?:\s?%|\s(?:{_S})(?![^\W\d_]))?", re.IGNORECASE)
+_SCALE_END = re.compile(rf"\s({_S})$", re.IGNORECASE)
 _YEAR = re.compile(r"^(19|20)\d{2}$")
 
 
@@ -186,11 +191,15 @@ def _same(a: float, c: float, d: int) -> bool:
 
 def number_supported(token: str, allowed: list[float]) -> bool:
     """A written number matches an allowed value as written, or as a percentage of a fraction (0.125 ->
-    12.5%), at the precision it was written with. '24' does not match 23: integers are exact."""
-    d = _decimals(token)
-    for c in _readings(token):
+    12.5%), or in a scale ('651,16 milyon' = 651157000 rounded to 0.01 million), at the precision it was
+    written with. '24' does not match 23: integers are exact."""
+    m = _SCALE_END.search(token)
+    factor = SCALES[m.group(1).lower()] if m else 1.0
+    num = token[:m.start()] if m else token
+    d = _decimals(num)
+    for c in _readings(num):
         for a in allowed:
-            if _same(a, c, d) or _same(a * 100, c, d):
+            if _same(a / factor, c, d) or (not m and _same(a * 100, c, d)):
                 return True
     return False
 

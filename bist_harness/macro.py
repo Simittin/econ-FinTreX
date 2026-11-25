@@ -24,13 +24,14 @@ TCMB_REPO_URL = ("https://www.tcmb.gov.tr/wps/wcm/connect/TR/TCMB+TR/Main+Menu/T
                  "Para+Politikasi/Merkez+Bankasi+Faiz+Oranlari/1+Hafta+Repo")
 FRED_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv?id={}"
 EVDS_SERIES = {"usdtry": "TP.DK.USD.A.YTL", "eurtry": "TP.DK.EUR.A.YTL", "cpi_index": "TP.GENENDEKS.T1"}
+FX_SERIES = ("usdtry", "eurtry")          # the exchange rates of the macro layer (tool parameter fx)
 SOURCES = {
     "usdtry": "TCMB/EVDS TP.DK.USD.A.YTL (indicative USD buying rate)",
     "eurtry": "TCMB/EVDS TP.DK.EUR.A.YTL (indicative EUR buying rate)",
     "cpi_index": "TÜİK via EVDS TP.GENENDEKS.T1 (CPI 2003=100)",
     "policy_rate": "TCMB one-week repo rate (effective dates), tcmb.gov.tr",
-    "fed_upper": "Federal Reserve target range upper limit, FRED DFEDTARU",
-    "fed_lower": "Federal Reserve target range lower limit, FRED DFEDTARL",
+    "fed_upper": "Federal Reserve (FOMC) target range upper limit, FRED DFEDTARU",
+    "fed_lower": "Federal Reserve (FOMC) target range lower limit, FRED DFEDTARL",
 }
 
 
@@ -127,7 +128,7 @@ def get_macro_context(start=None, end=None, as_of=None) -> dict:
     e = min(pd.Timestamp(end or as_of), as_of)
     out = {"period": [str(s.date()), str(e.date())], "as_of": str(as_of.date()), "sources": SOURCES,
            "series": {}, "warnings": []}
-    for fx in ("usdtry", "eurtry"):
+    for fx in FX_SERIES:
         d = load_series(fx, as_of)
         d = d[(d["date"] >= s) & (d["date"] <= e)]
         if d.empty:

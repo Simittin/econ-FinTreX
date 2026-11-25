@@ -91,6 +91,17 @@ def test_parse_call_and_path_preview():
     assert "windows.20d.most_lagging = \"MAVI\"" in lines and "windows.20d.peers[ticker=MAVI].lag = -0.1" in lines
 
 
+def test_the_backtest_result_after_costs_is_offered():
+    """Regression: 'base' was a noisy key everywhere, which hid scenarios.base (the result after the base
+    costs); the model could commit only n_trades from a backtest. Only the top-level 'base' (the strategy
+    definition of a variants output) is hidden."""
+    bt = {"tool": "run_backtest", "n_trades": 13, "scenarios": {"zero": {"win_rate": 0.7}, "base": {"win_rate": 0.69}}}
+    assert "scenarios.base.win_rate = 0.69" in path_preview(bt, 22, "run_backtest")
+    vr = {"base": {"tickers": ["ASELS"]}, "variants": [{"variant": "A", "win_rate": 0.6}]}
+    lines = path_preview(vr, 22, "run_backtest")
+    assert "variants[variant=A].win_rate = 0.6" in lines and not any(ln.startswith("base") for ln in lines)
+
+
 def test_a_bare_function_name_in_text_is_a_call():
     assert parse_call({"calls": [], "content": "advance"}, ["advance", "conclude"]) == ("advance", {})
     assert parse_call({"calls": [], "content": " `Advance`. "}, ["advance"]) == ("advance", {})
@@ -261,3 +272,124 @@ def test_evidence_limit_and_text_limits(tmp_path):
     assert "commit_evidence" not in {f["function"]["name"] for f in offered_functions(s)}
     assert s.step("commit_evidence", {"call_id": "C2", "path": "windows.20d.sector_median_return"})["code"] == \
         "EVIDENCE_LIMIT"
+
+
+def test_sector_is_a_closed_set_and_every_name_resolves(tmp_path):
+    """Observed: select_universe(sector='ALL') 8 times in a row although the error listed the valid names."""
+    from bist_harness.sector import sector_names
+    from bist_harness.sector import resolve_group
+    s = AnalysisSession("q", db_path=tmp_path / "s.db")
+    s.step("advance")
+    names = {f["function"]["name"]: f for f in offered_functions(s)}
+    props = names["select_universe"]["function"]["parameters"]["properties"]
+    assert "ALL" not in props["sector"]["enum"] and "Bankacılık" in props["sector"]["enum"]
+    assert "enum" not in props["tickers"].get("items", {})          # an unknown stock must still reach the gate
+    for n in sector_names():
+        resolve_group(n)                                             # nothing offered that the tools reject
+
+
+def test_a_repeated_tool_is_no_longer_offered_in_that_state(tmp_path):
+    """Observed: the same get_stock_history / get_index_history calls repeated 4 times in LOAD_MARKET_DATA."""
+    s = AnalysisSession("q", db_path=tmp_path / "r.db")
+    s.step("advance"); s.step("select_universe", {"tickers": ["MAVI"]}); s.step("advance")
+    assert s.state == "LOAD_MARKET_DATA" and "Optionally" in s.next_hint()
+    s.step("get_stock_history", {"ticker": "MAVI"})
+    assert "Optionally" not in s.next_hint() and "get_stock_history" not in s.next_hint()   # no invitation to repeat
+    assert s.step("get_stock_history", {"ticker": "MAVI"})["code"] == "REPEATED_STEP"
+    offered = {f["function"]["name"] for f in offered_functions(s)}
+    assert "get_stock_history" not in offered and {"get_index_history", "advance"} <= offered
+    s.step("advance")
+    assert s.state != "LOAD_MARKET_DATA" and not s.repeated_here()   # a new state starts with a clean slate
+
+
+def test_table_preview_shows_the_latest_rows_first():
+    """Regression: rows were listed oldest first, so the line limit hid the latest disclosed quarter."""
+    t = {"quarters": {"columns": ["period", "x"], "rows": [[f"2025/Q{i}", i] for i in range(1, 5)] + [["2026/Q1", 5]]}}
+    lines = path_preview(t, 2)
+    assert lines == ['quarters[period=2026/Q1].period = "2026/Q1"', "quarters[period=2026/Q1].x = 5"]
+
+
+def test_going_back_to_a_state_that_gave_nothing_new_is_not_offered_again(tmp_path):
+    """Observed: BUILD_EVIDENCE <-> CHECK_DATA_QUALITY 13 times, each visit repeating the same check."""
+    s = AnalysisSession("Perakende?", db_path=tmp_path / "o.db")
+    for n, a in GOOD[:9]:                                           # ... up to BUILD_EVIDENCE with one evidence
+        s.step(n, a)
+    assert s.state == "BUILD_EVIDENCE"
+    s.step("advance", {"to": "CHECK_DATA_QUALITY", "reason": "x"})
+    s.step("check_data_quality", {"tickers": ["MAVI", "BIMAS"]})      # new result: a productive visit
+    s.step("advance", {"to": "BUILD_EVIDENCE", "reason": "x"})
+    assert "CHECK_DATA_QUALITY" in s.legal_advance_targets()
+    s.step("advance", {"to": "CHECK_DATA_QUALITY", "reason": "x"})
+    assert s.step("check_data_quality", {"tickers": ["MAVI", "BIMAS"]})["code"] == "REPEATED_STEP"
+    s.step("advance", {"to": "BUILD_EVIDENCE", "reason": "x"})
+    assert "CHECK_DATA_QUALITY" not in s.legal_advance_targets()      # that visit produced nothing
+    r = s.step("advance", {"to": "CHECK_DATA_QUALITY", "reason": "x"})
+    assert r["code"] == "INVALID_TRANSITION" and "nothing new" in r["detail"]
+    assert "RUN_SECTOR_RELATIVE_ANALYSIS" in s.legal_advance_targets()  # other states are still reachable
+
+
+def test_runner_moves_on_when_nothing_new_happens_whatever_the_loop(tmp_path):
+    """A loop of individually valid steps (here: re-selecting the universe with other arguments) makes no
+    progress; the runner moves forward after NO_PROGRESS_TURNS turns and never records them for training."""
+    from bist_harness.harness.agent import NO_PROGRESS_TURNS
+    loop = [("select_universe", {"tickers": [t]}) for t in ["MAVI", "BIMAS"] * 6]
+    out = run_agent("q", Scripted([("advance", {}), ("select_universe", {"tickers": ["MAVI"]}),
+                                   ("plan_analysis", {"states": ["RUN_SECTOR_RELATIVE_ANALYSIS"], "reason": "x"})]
+                                  + loop), db_path=tmp_path / "w.db", review_fn=auto_review(), verbose=False,
+                    max_steps=20)
+    states = [t["state"] for t in out["transcript"]]
+    first_move = next(i for i, st in enumerate(states) if st != "SELECT_UNIVERSE" and i > 1)
+    assert first_move <= 3 + NO_PROGRESS_TURNS + 1                   # moved on, instead of looping to the end
+    looped = [t for t in out["transcript"] if t.get("no_progress")]
+    assert looped and not any(t["train_ok"] for t in looped)          # OK step by step, but never training data
+
+
+def test_memory_holds_only_human_decisions_and_no_wall_clock_date(tmp_path):
+    """Observed: an automatically reviewed experiment run entered the next run's prompt as a 'past case' (with
+    today's real date) and changed the answer to the same question."""
+    db = tmp_path / "m.db"
+    run_agent("Perakende?", Scripted(GOOD), db_path=db, review_fn=auto_review(), verbose=False)
+    s = AnalysisSession("Perakende?", db_path=db)
+    s.step("advance")
+    assert not s.step("select_universe", {"sector": "Perakende"}).get("past_cases")
+    human = AnalysisSession("Perakende?", db_path=db)
+    for n, a in GOOD:
+        human.step(n, a)
+    human.step("advance")
+    human.review("REJECT", "maximum drawdown too high", reviewer="human")
+    human.step("advance"); human.step("close")
+    s2 = AnalysisSession("Perakende?", db_path=db)
+    s2.step("advance")
+    cases = s2.step("select_universe", {"sector": "Perakende"})["past_cases"]
+    assert [c["analysis_id"] for c in cases] == [human.id] and "date" not in cases[0]
+
+
+def test_hint_lists_the_tools_of_the_state_not_called_yet(tmp_path):
+    """Observed twice: 'call one of its tools, then advance' -> calculate_fundamental_change never called."""
+    s = AnalysisSession("TUPRS bilanço?", db_path=tmp_path / "h.db")
+    s.step("advance")
+    s.step("select_universe", {"tickers": ["TUPRS"]})
+    s.step("plan_analysis", {"states": ["LOAD_FUNDAMENTALS"], "reason": "x"})
+    s.step("advance"); s.step("get_stock_history", {"ticker": "TUPRS"}); s.step("advance")
+    s.step("check_data_quality", {"tickers": ["TUPRS"]}); s.step("advance")
+    assert s.state == "LOAD_FUNDAMENTALS" and "the tools the question needs" in s.next_hint()
+    s.step("get_fundamental_metrics", {"ticker": "TUPRS"})
+    assert "not called yet: ['calculate_fundamental_change']" in s.next_hint()
+    s.step("calculate_fundamental_change", {"ticker": "TUPRS"})
+    assert s.next_hint().startswith("Done here")
+
+
+def test_indicator_settings_are_not_the_models_to_change(tmp_path):
+    from bist_harness import tools as T
+    from bist_harness.harness import HarnessConfig
+    s = AnalysisSession("q", db_path=tmp_path / "i.db")
+    s.state = "CALCULATE_TECHNICALS"
+    schema = {f["function"]["name"]: f for f in offered_functions(s)}["calculate_indicators"]
+    assert "config_overrides" not in schema["function"]["parameters"]["properties"]
+    r = s.call_tool("calculate_indicators", {"ticker": "ASELS", "config_overrides": {"bollinger": [2]}})
+    assert r["code"] == "BAD_ARGUMENTS"
+    b = AnalysisSession("q", HarnessConfig.preset("B"), db_path=tmp_path / "b.db")   # no harness: still offered
+    assert "config_overrides" in {f["function"]["name"]: f for f in offered_functions(b)}[
+        "calculate_indicators"]["function"]["parameters"]["properties"]
+    assert "needs 3 positive" in T.calculate_indicators("ASELS", config_overrides={"ichimoku": [1, 2, 3, 4]})["error"]
+    assert "error" not in T.calculate_indicators("ASELS", config_overrides={"bollinger": [20, 2.5]})

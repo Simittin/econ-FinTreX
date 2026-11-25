@@ -15,7 +15,7 @@ import pandas as pd
 from scipy import stats
 
 from . import config
-from .data import get_stock_history
+from .data import get_index_history, get_stock_history
 
 DAYS = {"MON": 0, "TUE": 1, "WED": 2, "THU": 3, "FRI": 4}
 DAY_NAMES = ["MON", "TUE", "WED", "THU", "FRI"]
@@ -44,6 +44,22 @@ def _signs(side: str, pattern: str) -> list[int]:
     if not s or set(s) - {"U", "D"}:
         raise ValueError(f"bad up/down sequence '{side}' in pattern '{pattern}' (use U and D, e.g. DDD => UU)")
     return [1 if ch == "U" else -1 for ch in s]
+
+
+def pattern_schema(weekday_only: bool = False) -> dict:
+    """JSON schema of a valid pattern, generated from the parser's own grammar (DAYS, PRESETS, U/D, LARGE_DOWN),
+    so a model can only write something this module can parse (observed: an invented preset name
+    'MON_TUE_WED_FALLS_THU_FRI_RISES' repeated until the session was aborted). The order rule (condition days
+    before outcome days) is not expressible here and stays a parser check with an explanatory error."""
+    day = "(" + "|".join(DAYS) + ")[+-]"
+    days = f"{day}(,{day}){{0,{len(DAYS) - 1}}}"
+    presets = sorted(k for k, v in PRESETS.items() if not weekday_only or any(d in v for d in DAYS))
+    alts = [{"type": "string", "enum": presets},
+            {"type": "string", "pattern": f"^{days} => {days}$", "description": "e.g. MON-,TUE-,WED- => THU+,FRI+"}]
+    if not weekday_only:
+        alts += [{"type": "string", "pattern": "^[UD]{1,5} => [UD]{1,5}$", "description": "e.g. DDD => UU"},
+                 {"type": "string", "pattern": "^LARGE_DOWN => [UD]{1,5}$"}]
+    return {"anyOf": alts}
 
 
 def _parse(pattern: str):
@@ -138,6 +154,34 @@ def _period_stats(obs: pd.DataFrame, cost_per_side: dict) -> dict:
     return out
 
 
+REGIME_KEYS = ("n_condition", "p_outcome_given_condition", "p_outcome_unconditional", "cond_mean_hold_return",
+               "uncond_mean_hold_return")
+
+
+def _by_regime(obs: pd.DataFrame, market: pd.DataFrame, edge, min_condition: int) -> dict:
+    """The same statistics inside each XU100 regime (doc section 12: 'test different market regimes',
+    'patterns conditional on XU100 direction'). Each regime is compared with its OWN unconditional rate, so a
+    pattern that only reflects a rising market does not look like an edge. The regime is read at the first
+    day of the observation (weekday: the week's first session; sequences: the last condition day), so it is
+    known when the condition is checked. `stable` = an edge in every regime that has enough cases."""
+    if obs.empty:
+        return {}
+    from .events import market_regimes
+    reg = market_regimes(market, pd.DatetimeIndex(obs["date"]))
+    out, verdicts = {}, []
+    for col in ("market_trend", "vol_regime"):
+        for label in sorted(reg[col].dropna().unique()):
+            sub = obs[(reg[col] == label).to_numpy()]
+            st = _period_stats(sub, config.COST_SCENARIOS)
+            row = {k: st.get(k) for k in REGIME_KEYS}
+            row["edge"] = bool(edge(st)) if st.get("n_condition", 0) >= min_condition else None
+            if row["edge"] is not None:
+                verdicts.append(row["edge"])
+            out[label] = row
+    out["stable_across_regimes"] = (all(verdicts) if verdicts else None)
+    return out
+
+
 def weekday_table(ret: pd.Series) -> list[dict]:
     """Mean/median/positive share for each weekday with Bonferroni-adjusted p-values (x5)."""
     rows = []
@@ -171,19 +215,23 @@ def test_weekday_pattern(ticker: str, pattern: str, in_sample=(None, None), out_
               "periods": {}, "warnings": [],
               "cost_assumptions_per_side": config.COST_SCENARIOS}
     alpha = 0.05 / max(1, n_patterns_tested)
+
+    def edge(st):
+        return (st.get("p_outcome_given_condition") is not None
+                and st["p_outcome_given_condition"] > st["p_outcome_unconditional"]
+                and (st.get("cond_mean_hold_return") or -1) > st["uncond_mean_hold_return"])
+
+    market = get_index_history(warmup=True)
     for name, (s, e) in periods.items():
         r = ret.loc[(ret.index >= s) & (ret.index <= e)]
         obs = _observations(r, kind, cond, outc)
         st = _period_stats(obs, config.COST_SCENARIOS)
         st["start"], st["end"] = str(s.date()), str(e.date())
         st["weekday_table"] = weekday_table(r)
+        st["by_regime"] = _by_regime(obs, market, edge, min_condition)
         result["periods"][name] = st
         if st.get("n_condition", 0) < min_condition:
             result["warnings"].append(f"SMALL_SAMPLE_{name.upper()}: condition met only {st.get('n_condition', 0)} times")
-    def edge(st):
-        return (st.get("p_outcome_given_condition") is not None
-                and st["p_outcome_given_condition"] > st["p_outcome_unconditional"]
-                and (st.get("cond_mean_hold_return") or -1) > st["uncond_mean_hold_return"])
     ins = result["periods"]["in_sample"]
     sig = (ins.get("binomial_p_value") is not None and ins["binomial_p_value"] < alpha)
     net_ok = (ins.get("net_mean_after_costs", {}).get(config.BASE_COST, -1) > 0)

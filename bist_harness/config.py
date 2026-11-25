@@ -12,6 +12,7 @@ AS_OF = "2026-09-10"            # analysis date: nothing published after this ma
 WARMUP_START = "2023-01-01"     # extra history used ONLY to warm up indicators
 
 INDEX_SYMBOL = "XU100.IS"
+INDEX_NAME = "BIST 100"       # the benchmark as people write it (XU100 = BIST 100)
 
 # Transaction cost scenarios, per side (buy or sell), as fractions.
 COST_SCENARIOS = {

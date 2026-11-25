@@ -162,7 +162,62 @@ def test_fundamental_support_must_be_the_latest_quarter(tmp_path):
     s = _session_with(tmp_path, calls, [])
     old = {"tool": "calculate_fundamental_change", "call_id": "C1", "path": "quarters[period=2026/Q1].label",
            "value": "IMPROVING", "args": {}, "label": "", "meaning": ""}
-    s.evidence = {"E1": old, "E2": {**old, "tool": "run_backtest"}}
+    reaction = {**old, "path": "group_comparison.IMPROVING.abn_vs_xu100_5d.mean", "value": 0.01}
+    s.evidence = {"E1": old, "E2": reaction, "E3": {**old, "tool": "run_backtest"}}
     assert FU not in s.legal_actions()                                       # an older quarter does not count
     s.evidence["E1"] = {**old, "path": "quarters[period=2026/Q2].label"}
+    assert FU in s.legal_actions()
+
+
+def _ev(cid, tool, path, value):
+    return {"tool": tool, "call_id": cid, "path": path, "value": value, "args": {}, "label": "", "meaning": ""}
+
+
+def test_review_screen_shows_the_harness_meaning_next_to_the_model_label(tmp_path):
+    """Observed: E5 = 13 (completed events) labelled by the model as 'failed cases'. The harness checks numbers,
+    not meanings, so the reviewer must see what each committed value actually is."""
+    from bist_harness.harness.review import render
+    from bist_harness.harness.store import load_bundle
+    s = AnalysisSession("Perakende?", db_path=tmp_path / "v.db")
+    s.step("advance"); s.step("select_universe", {"sector": "Perakende"}); s.step("advance"); s.step("advance")
+    s.step("check_data_quality", {"tickers": ["MAVI"]})
+    s.step("advance", {"to": "RUN_SECTOR_RELATIVE_ANALYSIS", "reason": "x"})
+    r = s.step("rank_sector_relative_strength", {"sector": "Perakende", "windows": [20]})
+    s.step("advance", {"to": "BUILD_EVIDENCE", "reason": "x"})
+    s.step("commit_evidence", {"call_id": r["call_id"], "path": "windows.20d.sector_median_return",
+                               "label": "number of failed cases"})
+    s.conclusion = {"action": "WATCH", "explanation": "x"}
+    text = render(s.final_output())          # the same renderer serves the live session and the review CLI
+    assert "harness meaning : rank_sector_relative_strength(sector=Perakende): windows / 20d / sector median " \
+           "return" in text and "model's label   : number of failed cases" in text
+    stored = load_bundle(s.id, tmp_path / "v.db")["committed_evidence"][0]
+    assert stored["meaning"] == s.evidence["E1"]["meaning"]                    # rebuilt from the decision log
+
+
+def test_a_candidate_needs_its_historical_verification_committed(tmp_path):
+    """Doc sections 18 and 25 (E7): the verification behind a candidate must be in the committed set, not only
+    somewhere in the session. Observed: a reversal candidate whose only committed backtest value was n_trades."""
+    calls = {"C1": call("C1", "detect_reversal_events", events()), "C2": call("C2", "run_backtest", tech_bt())}
+    s = _session_with(tmp_path, calls, [])
+    s.evidence = {"E1": _ev("C1", "detect_reversal_events", "conditions.ALL.success_rate_5d", 0.6),
+                  "E2": _ev("C2", "run_backtest", "n_trades", 20)}
+    assert TR not in s.legal_actions()
+    assert [f["rule"] for f in s.contradictions()["blocking"][TR]] == ["VERIFICATION_NOT_COMMITTED"]
+    s.evidence["E3"] = _ev("C2", "run_backtest", "scenarios.base.win_rate", 0.6)
+    assert TR in s.legal_actions()
+    s.evidence["E3"] = _ev("C2", "run_backtest", "scenarios.zero.win_rate", 0.6)      # before costs: not enough
+    assert TR not in s.legal_actions()
+    s.evidence["E3"] = _ev("C2", "run_backtest", "benchmark_difference_vs_xu100_base_cost", 0.1)
+    assert TR in s.legal_actions()
+    # the performance must come from a backtest that supports the rule, not from a failing one
+    calls["C3"] = call("C3", "run_backtest", tech_bt(avg=-0.01))
+    s.evidence["E3"] = _ev("C3", "run_backtest", "scenarios.base.win_rate", 0.6)
+    assert TR not in s.legal_actions()
+    # fundamental: the improving latest quarter alone is not enough; its historical reaction must be committed
+    calls["C4"] = call("C4", "calculate_fundamental_change", fund())
+    s.evidence = {"E1": _ev("C4", "calculate_fundamental_change", "quarters[period=2026/Q2].label", "IMPROVING"),
+                  "E3": _ev("C2", "run_backtest", "scenarios.base.win_rate", 0.6)}
+    assert "VERIFICATION_NOT_COMMITTED" in [f["rule"] for f in s.contradictions()["blocking"][FU]]
+    s.evidence["E2"] = _ev("C4", "calculate_fundamental_change", "group_comparison.IMPROVING.abn_vs_xu100_5d.mean",
+                           0.01)
     assert FU in s.legal_actions()

@@ -50,6 +50,16 @@ def _group_aliases() -> tuple[dict[str, set[str]], dict[str, str]]:
     return names, by_ticker
 
 
+def sector_names() -> list[str]:
+    """Sector names offered to the model: the group names and the Turkish sector labels of
+    config/universe.csv (every one resolves with resolve_group)."""
+    u = load_universe()
+    names = set(u["sector_group"].dropna())
+    if "sector_tr" in u:
+        names |= set(u["sector_tr"].dropna())
+    return sorted(names)
+
+
 def resolve_group(sector: str | None = None, tickers=None) -> tuple[str, list[str]]:
     """Explicit tickers win; otherwise match a group name, a document sector label or a member ticker
     (Turkish-insensitive; partial names ok when they point to a single group)."""

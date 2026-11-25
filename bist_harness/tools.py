@@ -219,6 +219,8 @@ def test_weekday_pattern(ticker: str, pattern: str, in_sample_start: str | None 
                          out_sample_end: str | None = None, n_patterns_tested: int = 1) -> dict:
     """Weekday / multi-day pattern test: occurrences, conditional vs unconditional returns, binomial and
     t-test p-values, cost-adjusted mean, separately in-sample and out-of-sample, plus a stability verdict.
+    by_regime: the same rates when XU100 is rising / falling and in high / low volatility, and whether the
+    edge holds in every regime (stable_across_regimes).
     If only the out-of-sample start is given, the in-sample period ends the day before it."""
     from .patterns import test_weekday_pattern as _t
 
@@ -287,7 +289,9 @@ def calculate_fundamental_change(ticker: str, start: str | None = None, end: str
                                  horizons: list[int] | None = None) -> dict:
     """QoQ / YoY changes of quarterly metrics for reports published in [start, end]; IMPROVING /
     NOT_IMPROVING / UNDETERMINED label per quarter; post-disclosure 1/5/20-day returns and abnormal returns
-    vs XU100 and the sector peer basket; comparison of improving vs other quarters (association only)."""
+    vs XU100 and the sector peer basket; comparison of improving vs other quarters (association only);
+    fundamental_x_technical: the same reaction split by the Supertrend state before publication
+    (e.g. IMPROVING&TECH_WEAK = improving quarter while the stock was technically weak)."""
     from .fundamentals import (IMPROVEMENT_RULES, calculate_fundamental_change as _c, fundamental_reaction_study,
                                get_fundamental_metrics as _g)
 
@@ -311,7 +315,7 @@ def calculate_fundamental_change(ticker: str, start: str | None = None, end: str
         if include_price_reaction:
             st = fundamental_reaction_study(ticker, s, e, hz)
             q = st.pop("quarters")
-            cols = ["period", "label", "reason", "event_day", "base_day"]
+            cols = ["period", "label", "reason", "event_day", "base_day", "technical_state"]
             for h in hz:
                 cols += [f"ret_{h}d", f"abn_vs_xu100_{h}d", f"abn_vs_peers_{h}d", f"complete_{h}d"]
             cols.append(f"end_day_{max(hz)}d")
@@ -320,6 +324,7 @@ def calculate_fundamental_change(ticker: str, start: str | None = None, end: str
             out["peers"] = st["peers"]
             out["quarters"] = q[[c for c in cols if c in q.columns]]
             out["group_comparison"] = st["groups"]
+            out["fundamental_x_technical"] = st["fundamental_x_technical"]
             out["counts"] = st["counts"]
             out["causality_note"] = st["causality_note"]
             out["warnings"] = st["warnings"]
@@ -416,6 +421,76 @@ def build_evidence_bundle(analysis_id: str) -> dict:
 
 
 # ----------------------------------------------------------------------------- tool descriptions
+def condition_names() -> list[str]:
+    """Every condition a tool accepts: a basic condition name or two joined with ' & '."""
+    from .events import BASIC_CONDITIONS
+    return BASIC_CONDITIONS + [f"{a} & {b}" for i, a in enumerate(BASIC_CONDITIONS) for b in BASIC_CONDITIONS[i + 1:]]
+
+
+def metric_names(tickers=None) -> list[str]:
+    """Metric columns available for these companies (union; banks and industrials differ)."""
+    from .fundamentals import get_fundamental_metrics as _g
+    out = set()
+    for t in tickers or []:
+        try:
+            df = _g(t)
+        except Exception:                                    # unknown stock: the gate handles it
+            continue
+        out |= {c for c in df.columns if c not in _NOT_METRICS}
+    return sorted(out)
+
+
+def param_choices(tickers=None) -> dict[str, list[str]]:
+    """THE closed sets of tool parameters, generated from the code's constants and the data. One source for
+    the tool descriptions, the model's output schema and the tests, so the three can never disagree.
+    `tickers` (the selected universe) narrows company-dependent sets such as metric names."""
+    from .events import EVENT_FAMILIES
+    from .macro import FX_SERIES
+    from .sector import sector_names
+    out = {"sector": sector_names(), "event": sorted(EVENT_FAMILIES), "conditions": condition_names(),
+           "condition": condition_names(), "index": [config.INDEX_SYMBOL.removesuffix(".IS")],
+           "fx": list(FX_SERIES)}
+    metrics = metric_names(tickers)
+    if metrics:
+        out["metrics"] = metrics
+    return out
+
+
+def _pattern_grammar():
+    from .patterns import pattern_schema
+    return pattern_schema()
+
+
+# Parameters whose valid values are a small language rather than a list: a JSON schema generated from the
+# parser's own grammar (enforced by the model's constrained output, like the closed sets).
+PARAM_GRAMMARS = {"pattern": _pattern_grammar}
+
+# Parameters the harness (configurations C-E) does not give to the model at all. The tools keep them (MCP raw
+# tools, configuration B, research use). Indicator definitions are fixed by the document's standard settings:
+# the model changing them (observed: Bollinger window 2, Ichimoku with 10 values) means "wrong parameters" in
+# the evaluation and opens data mining over settings.
+HIDDEN_FROM_MODEL = {"config_overrides": "indicator settings are fixed (indicators.DEFAULT_CONFIG)"}
+
+# Parameters that are deliberately NOT a closed set, with the reason. Every tool parameter must be either in
+# param_choices or here (tests/test_schema.py): a new parameter forces this decision instead of being forgotten.
+OPEN_PARAMS = {
+    "ticker": "an unknown stock must reach the risk gate (ANALYSIS_UNSAFE), so it cannot be restricted",
+    "tickers": "same as ticker",
+    "start": "date, format checked by the harness", "end": "date, format checked by the harness",
+    "date": "date, format checked by the harness",
+    "in_sample_start": "date", "in_sample_end": "date", "out_sample_start": "date", "out_sample_end": "date",
+    "metrics": "closed per company once a universe is selected (param_choices(tickers)); open before that",
+    "windows": "trading-day lengths (integers)", "horizons": "trading-day lengths (integers)",
+    "last_n": "integer", "top_n": "integer", "tolerance": "number", "n_patterns_tested": "integer",
+    "walk_forward_folds": "integer", "include_price_reaction": "boolean", "needs_fundamentals": "boolean",
+    "needs_macro": "boolean", "bundle": "object built from the selected universe",
+    "strategy": "a JSON schema per strategy type (harness.agent.strategy_schema)",
+    "analysis_id": "an id created by the harness",
+    "topic": "news topics: closed once the news layer (KAP) is connected",
+    "source_id": "speech sources: closed once the speech layer is connected",
+}
+
+
 def _describe() -> None:
     """Append the allowed values to the tool descriptions the model sees, generated from the code's own
     constants so that the descriptions can never drift from what the tools accept."""
@@ -424,6 +499,7 @@ def _describe() -> None:
     from .sector import build_sector_peer_groups
     from .strategies import STRATEGY_TYPES
 
+    ch = param_choices()
     dates = f"Dates are YYYY-MM-DD; nothing after {config.AS_OF} is used (later dates are clamped and reported)."
     sectors = f"sector: a group {sorted(build_sector_peer_groups())}, a sector label (e.g. 'Banking', 'Çimento') " \
               "or a member ticker; or give `tickers` explicitly."
@@ -434,7 +510,7 @@ def _describe() -> None:
     specs = "; ".join(f"{k}: required {v['required']}, optional {v['optional']}" for k, v in STRATEGY_TYPES.items())
     extra = {
         "get_stock_history": dates,
-        "get_index_history": dates + " index: 'XU100' (only benchmark in the snapshot).",
+        "get_index_history": dates + f" index: {ch['index']} (only benchmark in the snapshot).",
         "calculate_indicators": dates,
         "detect_reversal_events": f"{events} {conds} Default: all standard conditions. {dates}",
         "find_support_resistance": dates,
@@ -444,7 +520,7 @@ def _describe() -> None:
                                    + dates,
         "calculate_fundamental_change": "metrics: optional; default = the two metrics of the company's "
                                         "improving-quarter rule. " + dates,
-        "get_macro_context": "ticker: optional, adds the FX-vs-stock relationship; fx: 'usdtry' or 'eurtry'. " + dates,
+        "get_macro_context": f"ticker: optional, adds the FX-vs-stock relationship; fx: one of {ch['fx']}. " + dates,
         "run_backtest": f"strategy = {{'type': ..., ...}}; {specs}. For technical_event: {events} condition: one "
                         f"name or names joined with '&' from {BASIC_CONDITIONS}; variant 'A'..'E' adds evidence "
                         "layers (B sector, C fundamentals, D macro, E news). {'type': 'variants', 'base': "

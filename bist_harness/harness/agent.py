@@ -25,9 +25,10 @@ from pathlib import Path
 
 from .. import config, tools
 from .session import AnalysisSession, _clean_args
-from .states import ACTIONS, DEFAULT_DB, MANDATORY, HarnessConfig
+from .states import ACTIONS, DEFAULT_DB, MANDATORY, STATES, HarnessConfig
 
 STUCK_PATIENCE = 4
+NO_PROGRESS_TURNS = 6         # model turns without anything new before the runner moves forward (any loop)
 CALLS_PER_STATE = 3           # successful tool calls per state before the runner moves on (grows with tickers)
 from .store import dumps
 
@@ -103,21 +104,20 @@ def _json_type(tp) -> dict:
 
 
 def _field_schemas() -> dict:
-    """Schema of every strategy field, from the code's constants (events, conditions, variants)."""
-    from ..events import BASIC_CONDITIONS, EVENT_FAMILIES
+    """Schema of every strategy field. The closed sets come from tools.param_choices, the same source as the
+    tool descriptions (free text let qwen2.5:7b write "CLOSE > EMA(20) AND CLOSE < EMA(50)" eight times)."""
+    from ..patterns import pattern_schema
     from ..variants import VARIANTS
+    ch = tools.param_choices()
     technical = {"tickers": {"type": "array", "items": {"type": "string"}},
-                 "event": {"type": "string", "enum": sorted(EVENT_FAMILIES)},
-                 # a condition name or a pair joined with ' & ' (generated from BASIC_CONDITIONS): free text let
-                 # qwen2.5:7b write "CLOSE > EMA(20) AND CLOSE < EMA(50)" eight times
-                 "condition": {"type": "string", "enum": BASIC_CONDITIONS + [
-                     f"{a} & {b}" for i, a in enumerate(BASIC_CONDITIONS) for b in BASIC_CONDITIONS[i + 1:]]},
+                 "event": {"type": "string", "enum": ch["event"]},
+                 "condition": {"type": "string", "enum": ch["condition"]},
                  "hold": {"type": "integer"}, "episodes_only": {"type": "boolean"},
                  "variant": {"type": "string", "enum": VARIANTS}}
-    return {**technical, "sector": {"type": "string"}, "window": {"type": "integer"},
+    return {**technical, "sector": {"type": "string", "enum": ch["sector"]}, "window": {"type": "integer"},
             "lag_threshold": {"type": "number"}, "require_strong_sector": {"type": "boolean"},
             "only_worst": {"type": "boolean"}, "episode_gap": {"type": "integer"}, "ticker": {"type": "string"},
-            "pattern": {"type": "string", "description": "weekday form, e.g. 'MON- => FRI+'"},
+            "pattern": pattern_schema(weekday_only=True),
             "name": {"type": "string"},
             "base": {"type": "object", "additionalProperties": False, "required": ["tickers", "event"],
                      "properties": {k: v for k, v in technical.items() if k != "variant"}}}
@@ -138,23 +138,29 @@ def strategy_schema() -> dict:
     return {"anyOf": alts}
 
 
-def function_schema(name: str, fn, description: str, enforce: bool = True) -> dict:
-    """JSON schema of one callable. With `enforce` (harness configurations C-E) the closed sets of the harness
-    are part of the schema: `advance.to` must be a state name and `conclude.action` one of the 8 actions.
-    Tickers are never restricted: the model must be able to name an unknown stock so that the gate can
-    block it."""
+def function_schema(name: str, fn, description: str, enforce: bool = True, choices: dict | None = None) -> dict:
+    """JSON schema of one callable. With `enforce` (harness configurations C-E) every closed set is part of the
+    schema: the harness's own (`advance.to`, `conclude.action`, plan states) and every tool parameter listed in
+    `choices` (tools.param_choices: sectors, events, conditions, metrics, index, fx). Observed without it:
+    sector='ALL' 8 times, metrics=['revenue', 'net_income'] in 3 runs. Tickers are never restricted
+    (tools.OPEN_PARAMS): an unknown stock must reach the gate."""
     import inspect
     from .states import STATES
     hints = typing.get_type_hints(fn)
     props, required = {}, []
     for p in inspect.signature(fn).parameters.values():
-        if p.name in ("self", "reviewer"):
+        if p.name in ("self", "reviewer") or (enforce and p.name in tools.HIDDEN_FROM_MODEL):
             continue
         props[p.name] = strategy_schema() if p.name in ("spec", "strategy") else _json_type(hints.get(p.name, str))
         if enforce and (name, p.name) == ("advance", "to"):
             props[p.name] = {"type": "string", "enum": STATES}
         if enforce and (name, p.name) == ("conclude", "action"):
             props[p.name] = {"type": "string", "enum": ACTIONS}
+        if enforce and p.name in tools.PARAM_GRAMMARS:
+            props[p.name] = tools.PARAM_GRAMMARS[p.name]()
+        if enforce and choices and p.name in choices:
+            enum = {"type": "string", "enum": choices[p.name]}
+            props[p.name] = {"type": "array", "items": enum} if props[p.name].get("type") == "array" else enum
         if (name, p.name) == ("plan_analysis", "states"):
             from .states import PLANNABLE
             props[p.name] = {"type": "array", "items": {"type": "string", "enum": PLANNABLE}}
@@ -167,10 +173,15 @@ def function_schema(name: str, fn, description: str, enforce: bool = True) -> di
 
 def offered_functions(s: AnalysisSession) -> list[dict]:
     enforce = s.cfg.enforce_states
-    out = [function_schema(n, tools.REGISTRY[n], tools.REGISTRY[n].__doc__ or n, enforce) for n in s.allowed_tools()]
+    # a tool repeated with identical arguments in this state visit is not offered again until the state changes
+    # (observed: get_stock_history / get_index_history repeated 4 times in LOAD_MARKET_DATA)
+    skip = s.repeated_here() if enforce else set()
+    choices = tools.param_choices((s.universe or {}).get("tickers")) if enforce else None
+    out = [function_schema(n, tools.REGISTRY[n], tools.REGISTRY[n].__doc__ or n, enforce, choices)
+           for n in s.allowed_tools() if n not in skip]
     for a in s.allowed_actions():
         if a in ACTION_DOCS:
-            f = function_schema(a, getattr(s, a), ACTION_DOCS[a], enforce)
+            f = function_schema(a, getattr(s, a), ACTION_DOCS[a], enforce, choices)
             if a == "conclude" and enforce:
                 # only the actions that can pass the deterministic rules now (gate, candidate evidence)
                 f["function"]["parameters"]["properties"]["action"]["enum"] = s.legal_actions()
@@ -202,14 +213,14 @@ TEXT_LIMITS = {"label": 120, "reason": 200, "explanation": 1500}
 
 
 def evidence_paths(s: AnalysisSession) -> list[tuple[str, list[str]]]:
-    """(call_id, paths) for every call whose paths are listed in PATHS (same selection as paths_block)."""
+    """(call_id, paths) the model may commit: exactly the calls and lines listed in PATHS (listed_calls), so a
+    value the model has not been shown can never be offered; already committed pairs are left out (observed:
+    the same evidence re-committed 10 times)."""
     out = []
-    for c in s.calls.values():
-        if c["status"] != "ok" or c["tool"] in NOT_EVIDENCE_TOOLS or c["output"].get("status") == "NOT_AVAILABLE":
+    for c, lines in listed_calls(s):
+        if lines is None:
             continue
-        lines = path_preview(c["output"], PATH_LINES.get(c["tool"], 6), c["tool"])
         done = {e["path"] for e in s.evidence.values() if e["call_id"] == c["call_id"]}
-        # already committed pairs are not offered again (observed: the same evidence re-committed 10 times)
         out.append((c["call_id"], [p for p in (ln.split(" = ", 1)[0] for ln in lines) if p not in done]))
     return out
 
@@ -246,15 +257,18 @@ def function_catalogue(functions: list[dict]) -> str:
 # Lines of PATHS per tool (answering tools first) and keys that are never useful evidence. The whole PATHS block
 # is also capped: a small model with an 8k context loses the function-call format when the prompt overflows
 # (observed with qwen2.5:7b at ~6.6k tokens of PATHS).
-PATH_LINES = {"run_backtest": 22, "rank_sector_relative_strength": 12, "detect_reversal_events": 12,
-              "test_weekday_pattern": 12, "calculate_fundamental_change": 12, "get_fundamental_metrics": 10,
+PATH_LINES = {"run_backtest": 22, "rank_sector_relative_strength": 12, "detect_reversal_events": 20,
+              "test_weekday_pattern": 18, "calculate_fundamental_change": 22, "get_fundamental_metrics": 18,
               "calculate_indicators": 10, "get_macro_context": 8, "find_support_resistance": 8,
               "get_stock_history": 4, "get_index_history": 4}
 NOT_EVIDENCE_TOOLS = {"check_data_quality", "build_evidence_bundle"}
 NOISY_KEYS = {"money", "execution", "spec", "trades_sample", "members", "sources", "config", "weekday_table",
               "incomplete_dates", "episode_dates", "counting_rule", "success_rule", "rule", "notes", "change_rule",
               "causality_note", "units", "source", "interpretation_rule", "multiple_testing_note", "last_bars",
-              "cost_assumptions_per_side", "improvement_rule", "growth_basis_note", "peers_list", "base"}
+              "cost_assumptions_per_side", "improvement_rule", "growth_basis_note", "peers_list"}
+# Keys hidden only at the top of an output. "base" there is the variants' strategy definition; deeper down,
+# scenarios.base is the backtest result after the base costs and must stay visible.
+TOP_LEVEL_SKIP = {"tool", "inputs", "as_of", "warnings", "base"}
 PATHS_CHAR_BUDGET = 7500
 
 # The fields that carry each tool's RESULT, shown first in PATHS (tool-level knowledge, not tied to a question).
@@ -262,20 +276,28 @@ PATHS_CHAR_BUDGET = 7500
 # sector_catchup backtest was never shown, the model committed the XU100 difference instead).
 RESULT_FIELDS = {
     "run_backtest": [r"^catchup_study\.horizons\.\w+\.(hit_rate_outperformed_peers|gap_closed_rate|n_complete|"
-                     r"false_positive_rate|mean_relative_return)$", r"^variants\[", r"^best_with_enough_trades$",
+                     r"false_positive_rate|mean_relative_return)$", r"^variants\[.*\]\.(n_trades|cumulative_return|win_rate|vs_xu100)$", r"^best_with_enough_trades",
                      r"^n_trades$", r"^scenarios\.base\.(cumulative_return|win_rate|sharpe|max_drawdown|"
                      r"excess_vs_policy_rate|real_return)$", r"^benchmark_difference_vs_xu100_base_cost$",
                      r"^difference_vs_policy_rate_base_cost$", r"^walk_forward\.folds_beating"],
     "rank_sector_relative_strength": [r"most_lagging$", r"sector_median_return$", r"sector_strong$",
                                       r"\.(lag_vs_sector_median|is_laggard|return)$", r"xu100_return$"],
-    "detect_reversal_events": [r"^n_episodes$", r"^conditions\.ALL\.(success_rate_5d|success_5d|failure_5d|"
-                               r"n_complete|mean_strength_5d)$", r"^expected_direction$",
-                               r"^conditions\.[^.]+\.success_rate_5d$"],
+    # doc sections 8 and 13: event count, bounce/failure count, reversal strength over 1/3/5/10 days, single vs
+    # combined conditions, events whose forward window is not complete yet
+    "detect_reversal_events": [r"^n_episodes$", r"^n_event_days$", r"^conditions\.ALL\.(success_rate_5d|success_5d|"
+                               r"failure_5d|n_complete|n_incomplete|mean_strength_5d)$", r"^expected_direction$",
+                               r"^conditions\.[^.]+\.(success_rate_5d|n_complete)$",
+                               r"^conditions\.ALL\.horizons\.\w+\.mean_reversal_strength$"],
     "test_weekday_pattern": [r"^verdict$", r"^periods\.\w+\.(p_outcome_given_condition|p_outcome_unconditional|"
-                             r"binomial_p_value|n_condition|cond_mean_hold_return)$", r"net_mean_after_costs\.base$"],
+                             r"binomial_p_value|n_condition|cond_mean_hold_return)$", r"net_mean_after_costs\.base$",
+                             r"^periods\.\w+\.by_regime\.(stable_across_regimes|\w+\.(edge|p_outcome_given_condition|"
+                             r"n_condition))$"],
     "calculate_fundamental_change": [r"^company_type$", r"^counts\.", r"^quarters\[.*\]\.label$",
+                                     r"^group_comparison\.(IMPROVING|NOT_IMPROVING)\.abn_vs_xu100_(5|20)d\.mean$",
+                                     r"^fundamental_x_technical\.[^.]+\.abn_vs_xu100_5d\.mean$",
+                                     r"^quarters\[.*\]\.technical_state$", r"^quarters\[.*\]\.abn_vs_(xu100|peers)_(1|5|20)d$",
                                      r"^group_comparison\.\w+\.abn_vs_(xu100|peers)_(5|20)d\.mean$",
-                                     r"^quarters\[.*\]\.abn_vs_xu100_(5|20)d$", r"^changes\["],
+                                     r"^fundamental_x_technical\.[^.]+\.abn_vs_xu100_20d\.mean$", r"^changes\["],
     "get_fundamental_metrics": [r"^company_type$", r"^quarters\["],
     "calculate_indicators": [r"^states\.", r"^price_vs\.", r"^values\.(rsi|close|kama|supertrend|bb_lower|bb_upper)$"],
     "get_macro_context": [r"change_pct$", r"latest_yoy_inflation$", r"policy_rate\.at_period_end$",
@@ -300,12 +322,14 @@ def path_preview(output: dict, limit: int = 45, tool: str | None = None) -> list
         if isinstance(x, dict) and set(x) == {"columns", "rows"}:
             rows = x["rows"]
             key = x["columns"][0]
-            for r in rows[-4:]:
+            # newest row first: when the line limit cuts the preview, the oldest rows go, never the latest
+            # (observed: the 10-line limit showed only EREGL 2025/Q3 and hid the latest quarter 2026/Q2)
+            for r in reversed(rows[-4:]):
                 walk(dict(zip(x["columns"], r)), f"{p}[{key}={r[0]}]", depth + 1)
             return
         if isinstance(x, dict):
             for k, v in x.items():
-                if (p == "" and k in ("tool", "inputs", "as_of", "warnings")) or k in NOISY_KEYS:
+                if (p == "" and k in TOP_LEVEL_SKIP) or k in NOISY_KEYS:
                     continue
                 walk(v, f"{p}.{k}" if p else str(k), depth + 1)
             return
@@ -322,10 +346,22 @@ def path_preview(output: dict, limit: int = 45, tool: str | None = None) -> list
     walk(output, "", 0)
     patterns = [re.compile(p) for p in RESULT_FIELDS.get(tool, [])]
 
-    def rank(i):
+    # Round robin over the result fields: the k-th line of every field before the (k+1)-th of any field, so a
+    # field with many lines (4 windows x peers, 5 variants) can never crowd another field out of the limit
+    # (observed: scenarios.base, peer lags and the latest quarter were hidden; tests/test_visibility.py).
+    hits, seen = [], {}
+    for i in range(len(lines)):
         path = lines[i][1].split(" = ", 1)[0]
         hit = next((k for k, pat in enumerate(patterns) if pat.search(path)), len(patterns))
-        return hit, lines[i][0], i                                   # result fields, then shallow, stable
+        nth = seen.get(hit, 0)
+        seen[hit] = nth + 1
+        hits.append((hit, nth))
+
+    def rank(i):
+        hit, nth = hits[i]
+        if hit == len(patterns):                                     # not a result field: after all of them
+            return 1, 0, 0, lines[i][0], i
+        return 0, nth, hit, 0, i
 
     return [lines[i][1] for i in sorted(range(len(lines)), key=rank)[:limit]]
 
@@ -338,25 +374,37 @@ def _args_brief(args: dict) -> str:
     return "(" + ", ".join(f"{k}={v}" for k, v in keep.items()) + ")" if keep else ""
 
 
-def paths_block(s: AnalysisSession) -> list[str]:
-    """PATHS for commit_evidence within a character budget: answering tools first, newest calls first."""
+def listed_calls(s: AnalysisSession) -> list[tuple[dict, list[str] | None]]:
+    """(call, preview lines) of every evidence call: answering tools first, newest first, within the PATHS
+    character budget; lines = None when the call did not fit (it is then neither shown nor offered)."""
     out, used = [], 0
     calls = [c for c in s.calls.values() if c["status"] == "ok" and c["tool"] not in NOT_EVIDENCE_TOOLS
              and c["output"].get("status") != "NOT_AVAILABLE"]
     calls.sort(key=lambda c: (-PATH_LINES.get(c["tool"], 6), -int(c["call_id"][1:])))
     for c in calls:
+        lines = path_preview(c["output"], PATH_LINES.get(c["tool"], 6), c["tool"])
+        size = sum(len(ln) + 40 for ln in lines)
+        if used + size > PATHS_CHAR_BUDGET:
+            out.append((c, None))
+            continue
+        out.append((c, lines))
+        used += size
+    return out
+
+
+def paths_block(s: AnalysisSession) -> list[str]:
+    """PATHS for commit_evidence: the same selection as evidence_paths (listed_calls)."""
+    out = []
+    for c, lines in listed_calls(s):
+        if lines is None:
+            out.append(f"# {c['call_id']} = {c['tool']} (not listed: too many results; not committable)")
+            continue
         # Each line is already the two arguments of commit_evidence; the call is described in a comment that
         # cannot be mistaken for a path (a 'tool(args):' header was copied as a path by qwen2.5:7b).
-        block = [f"# {c['call_id']} = {c['tool']} {_args_brief(c['args'])}".rstrip()]
-        for ln in path_preview(c["output"], PATH_LINES.get(c["tool"], 6), c["tool"]):
+        out.append(f"# {c['call_id']} = {c['tool']} {_args_brief(c['args'])}".rstrip())
+        for ln in lines:
             path, value = ln.split(" = ", 1)
-            block.append(f'call_id="{c["call_id"]}" path="{path}"   value: {value}')
-        size = sum(len(b) for b in block)
-        if used + size > PATHS_CHAR_BUDGET:
-            out.append(f"# {c['call_id']} = {c['tool']} (not listed; a wrong path returns the available keys)")
-            continue
-        out += block
-        used += size
+            out.append(f'call_id="{c["call_id"]}" path="{path}"   value: {value}')
     return out
 
 
@@ -571,6 +619,7 @@ def run_agent(question: str, client, preset: str = "E", db_path=None, max_steps:
     s = AnalysisSession(question, HarnessConfig.preset(preset), db_path=db_path)
     review_fn = review_fn or prompt_review
     last, recent, nudge, invalid_run = None, [], None, 0
+    marker, still = None, 0                 # progress watchdog (see the end of the loop)
     transcript, llm = [], {"turns": 0, "seconds": 0.0, "prompt_tokens": 0, "output_tokens": 0, "no_call": 0,
                          "parse_modes": {}, "runner_advances": 0}
     for _ in range(max_steps):
@@ -652,6 +701,25 @@ def run_agent(question: str, client, preset: str = "E", db_path=None, max_steps:
             if verbose:
                 print(f"[{last['state']:<32}] {name:<30} -> {last['code']}"
                       + (f": {str(last.get('detail'))[:90]}" if last.get("detail") else ""), flush=True)
+        # General watchdog: whatever the loop looks like (repeats, invalid calls, going back and forth between
+        # states), progress means a new successful call, new evidence, a state further than ever, or a new
+        # conclusion attempt. Without any for NO_PROGRESS_TURNS turns the runner moves forward, if the state's
+        # requirements are met (no harness rule is relaxed). Those turns are taken out of the training data
+        # even when each step was individually OK (going back and forth is OK step by step, but must not be
+        # learned).
+        now = (sum(c["status"] == "ok" for c in s.calls.values()), len(s.evidence),
+               max(STATES.index(v) for v in s.visited), s.attempts)
+        still = still + 1 if now == marker else 0
+        marker = now
+        if still >= NO_PROGRESS_TURNS and s.cfg.enforce_states and s._exit_problem() is None \
+                and s.state not in ("GENERATE_EXPLANATION", "HUMAN_REVIEW", "LOG_AND_CLOSE"):
+            for t in transcript[-still:]:
+                t["train_ok"], t["no_progress"] = False, True
+            last = s.step("advance", {"reason": f"moved on by the runner: no progress in {still} turns"})
+            recent.append(f"runner:no-progress-advance->{last['code']}")
+            llm["runner_advances"] += 1
+            still = 0
+            continue
         if invalid_run >= STUCK_PATIENCE and s.cfg.enforce_states and s._exit_problem() is None \
                 and s.state not in ("GENERATE_EXPLANATION", "HUMAN_REVIEW", "LOG_AND_CLOSE"):
             # stuck in a state whose requirements are already met (optional, or mandatory without an unmet exit

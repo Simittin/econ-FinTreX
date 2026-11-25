@@ -24,11 +24,13 @@ from .. import config, quality, tools
 from ..data import load_universe
 from . import evidence as E
 from .contradictions import find_contradictions, unsupported_candidates
+from .entities import question_entities
 from .states import (ACTIONS, CANDIDATE_SOURCES, CANDIDATES, DISCLAIMER, GATE_ALLOWED, HARNESS_ACTIONS,
                      MANDATORY, PLANNABLE, REVIEW_DECISIONS, STATE_ACTIONS, STATE_TOOLS, STATES, HarnessConfig)
 from .store import Store, dumps, now, observed_summary
 
 FUNDAMENTAL_TOOLS = {"get_fundamental_metrics", "calculate_fundamental_change"}
+NON_ANALYSIS_TOOLS = {"build_evidence_bundle"}     # session tools: never suggested as a missing analysis
 MACRO_TOOLS = {"get_macro_context"}
 BACK_FROM = STATES.index("BUILD_EVIDENCE")          # going back is allowed from here ...
 BACK_LIMIT = STATES.index("RISK_GATE")               # ... until the risk gate has been entered
@@ -102,6 +104,18 @@ class AnalysisSession:
         for d in E.future_mentions(question):
             self.issues.append(quality._issue("LOOKAHEAD_DATE_AFTER_AS_OF",
                                               f"the question refers to {d}, after the analysis date {config.AS_OF}"))
+        # the stocks the question names are read from the question, like its dates: the model cannot leave a
+        # named stock out of the analysis (see entities.py)
+        self.named = question_entities(question, set(load_universe()["ticker"]))
+        # the analysis date is read from the question too: its latest day-precise date (at most AS_OF). Observed:
+        # for 'IS 01.01.2024-31.12.2025, OOS 01.01.2026-10.09.2026' the model selected end=2025-12-31 and the
+        # harness, taking the model's choice as the analysis date, refused the out-of-sample test as look-ahead.
+        past = [d for d in E._dates_in(question) if d <= config.AS_OF]
+        self.question_date = max(past) if past else None
+        for t in self.named["unknown"]:
+            self.issues.append(quality._issue("UNKNOWN_TICKER_OR_NO_PRICES",
+                                              f"the question names {t}, which is not in the study universe "
+                                              "(config/universe.csv): there is no data for it", ticker=t))
 
     # ------------------------------------------------------------------ helpers
     def _result(self, ok: bool, code: str, detail: str = "", kind: str = "action", name: str = "", args=None,
@@ -114,9 +128,11 @@ class AnalysisSession:
 
     @property
     def analysis_date(self) -> str:
-        """The date the question is asked at: the selected period end (at most AS_OF). Nothing after it may be
-        used, not only nothing after AS_OF: 'as of 30.06.2025' must not see July 2025."""
-        return (self.period or {}).get("end") or config.AS_OF
+        """The date the question is asked at. Nothing after it may be used, not only nothing after AS_OF:
+        'as of 30.06.2025' must not see July 2025. It is the latest date the QUESTION names (at most AS_OF);
+        without a date in the question, the selected period end; otherwise AS_OF. A single date is read as
+        'as of' (the safe reading): 'since 01.01.2025' would be too restrictive, never a leak (limitation)."""
+        return self.question_date or (self.period or {}).get("end") or config.AS_OF
 
     @property
     def blocked(self) -> bool:
@@ -140,6 +156,17 @@ class AnalysisSession:
         return [a for a in acts if a not in CANDIDATES
                 or (used & CANDIDATE_SOURCES[a] and "run_backtest" in used and a not in contradicted)]
 
+    def repeated_here(self) -> set[str]:
+        """Tools whose identical successful call was repeated during the current visit of this state. Their
+        result is already there (deterministic), so offering them again only invites another repeat."""
+        out = set()
+        for r in reversed(self.steps):
+            if r["state"] != self.state:
+                break
+            if r["code"] == "REPEATED_STEP" and r["kind"] == "tool":
+                out.add(r["name"])
+        return out
+
     def contradictions(self) -> dict:
         """Orchestrator contradiction check over every successful call of the session (doc section 20)."""
         if not self.cfg.enforce_evidence:
@@ -157,8 +184,10 @@ class AnalysisSession:
         i = STATES.index(self.state)
         if not self.cfg.enforce_states:
             return [s for s in STATES if s != self.state]
-        if self.blocked and i < STATES.index("RISK_GATE") and (self.state != "SELECT_UNIVERSE" or self.universe):
-            return ["RISK_GATE"]                    # unanswerable question: straight to the gate
+        if self.blocked and self.universe and i < STATES.index("RISK_GATE"):
+            # unanswerable question: straight to the gate, once the (mandatory) universe step is done. Before it,
+            # offering RISK_GATE only produced refusals (observed: 4 x MANDATORY_STATE_SKIP from START)
+            return ["RISK_GATE"]
         out = []
         nxt = self._next_required()
         if nxt is not None:
@@ -172,8 +201,30 @@ class AnalysisSession:
                 if s in PLANNABLE:
                     out.append(s)
         if BACK_FROM <= i < BACK_LIMIT:
-            out = [s for s in STATES[BACK_TO_MIN:i]] + out
+            dead = self.unproductive_back_targets()
+            out = [s for s in STATES[BACK_TO_MIN:i] if s not in dead] + out
         return out
+
+    def unproductive_back_targets(self) -> set[str]:
+        """States that the analysis went back to and that produced no new successful tool call during that last
+        backward visit. Going back is for gathering MORE data; going back again to a state that gave nothing new
+        is a loop (observed: BUILD_EVIDENCE <-> CHECK_DATA_QUALITY 13 times, each time repeating the same
+        check). Derived from the step log, so it holds for every state and every kind of oscillation."""
+        blocks: list[tuple[str, list[dict]]] = []
+        for r in self.steps:
+            if blocks and blocks[-1][0] == r["state"]:
+                blocks[-1][1].append(r)
+            else:
+                blocks.append((r["state"], [r]))
+        dead = set()
+        for k in range(1, len(blocks)):
+            st, rows = blocks[k]
+            if STATES.index(st) < STATES.index(blocks[k - 1][0]):          # entered by going back
+                produced = any(r["kind"] == "tool" and r["code"] == "OK" for r in rows)
+                (dead.discard if produced else dead.add)(st)
+        if blocks and blocks[-1][0] == self.state:
+            dead.discard(self.state)                                       # the visit in progress is not over
+        return dead
 
     def _next_required(self) -> str | None:
         """With a plan: the next state the analysis must go through, i.e. the next mandatory state or the next
@@ -296,16 +347,23 @@ class AnalysisSession:
         if s == "RUN_BACKTEST":
             if not any(c["tool"] == "run_backtest" and c["status"] == "ok" for c in self.calls.values()):
                 return "Call run_backtest with the rule behind the question (mandatory)."
-            if not any(e["tool"] == "run_backtest" for e in self.evidence.values()):
-                return ("Commit the key backtest results with commit_evidence (path from PATHS), then advance. This "
-                        "is the last chance to commit evidence: a candidate conclusion needs a committed value that "
-                        "supports it (e.g. a hit rate or win rate above 50% at the horizon the question asks about).")
+            from .contradictions import _is_performance_path
+            if not any(e["tool"] == "run_backtest" and (_is_performance_path(e["path"])
+                                                        or e["path"].startswith("catchup_study."))
+                       for e in self.evidence.values()):
+                return ("Commit the key backtest RESULT with commit_evidence (path from PATHS), then advance: a result "
+                        "after costs (scenarios.base.win_rate / cumulative_return, benchmark_difference_vs_xu100_"
+                        "base_cost, a variant's result, or a catchup_study hit rate), not only a count. This is the "
+                        "last chance to commit evidence: a candidate conclusion needs its backtest result committed.")
             return "Call advance."
         if s == "RISK_GATE":
             return f"Risk gate: {self.gate}. Call advance."
         if s == "GENERATE_EXPLANATION" and self.blocked and not self.evidence:
+            # the reason is the gate's own finding, so the explanation states the real one (observed: an unknown
+            # stock explained as 'data after the analysis date')
+            why = "; ".join(i["detail"] for i in self.issues if i["severity"] in ("HARD_BLOCK", "ANALYSIS_UNSAFE"))
             return ("Call conclude with action ANALYSIS_UNSAFE. There is NO committed evidence: do not cite any "
-                    "evidence id (E1, E2, ...); explain in words why the question cannot be analysed.")
+                    f"evidence id (E1, E2, ...); explain in words why the question cannot be analysed: {why}.")
         if s == "GENERATE_EXPLANATION":
             allowed = self.legal_actions()
             blocked = self.contradictions()["blocking"]
@@ -315,12 +373,23 @@ class AnalysisSession:
                     "ids and use only committed numbers.").replace("  ", " ")
         if s in ("HUMAN_REVIEW", "LOG_AND_CLOSE"):
             return "The runner handles review and closing."
-        if s in ("LOAD_MARKET_DATA", "PREVIEW_STRATEGIES"):
+        if s in ("LOAD_MARKET_DATA", "PREVIEW_STRATEGIES") and not made_here:
+            # once a call is made here the generic 'Done here' below applies: a permanent 'use this state's
+            # tools' made qwen2.5:7b repeat the same two calls until the runner moved on
             return "Optionally use this state's tools; then call advance."
+        # list the tools of this state not called yet: 'call one tool, then advance' made the model skip the tool
+        # that answered the question (observed twice: calculate_fundamental_change never called for 1/5/20-day
+        # reactions). Repeats stay excluded (REPEATED_STEP, repeated_here) and the call budget still applies.
+        called = {c["tool"] for c in self.calls.values() if c["state"] == s and c["status"] == "ok"}
+        left = [t for t in STATE_TOOLS[s] if t not in called and t not in NON_ANALYSIS_TOOLS]
         if made_here:
+            if left:
+                return (f"Tools of this state not called yet: {left}. Call one only if the question still needs "
+                        "it; otherwise advance, or advance(to=<next state you need>, reason=...).")
             return "Done here: call advance, or advance(to=<next state you need>, reason=...)."
         if self.plan is not None and s in self.plan:
-            return f"This state is in your plan: call one of its tools ({STATE_TOOLS[s]}) for the question, then advance."
+            return (f"This state is in your plan: call the tools the question needs from {STATE_TOOLS[s]}, then "
+                    "advance.")
         return ("If the question needs this state's tools, call one; otherwise advance(to=<next state you need>, "
                 "reason=...).")
 
@@ -339,6 +408,10 @@ class AnalysisSession:
             return self._result(False, "TOOL_NOT_ALLOWED_IN_STATE",
                                 f"'{name}' belongs to {home}; tools allowed in {self.state}: {self.allowed_tools()}",
                                 "tool", name, args)
+        hidden = sorted(set(args) & set(tools.HIDDEN_FROM_MODEL)) if self.cfg.enforce_states else []
+        if hidden:
+            return self._result(False, "BAD_ARGUMENTS", f"{hidden} cannot be set in the harness: "
+                                + "; ".join(tools.HIDDEN_FROM_MODEL[h] for h in hidden), "tool", name, args)
         fn = tools.REGISTRY[name]
         try:
             inspect.signature(fn).bind(**args)
@@ -431,6 +504,10 @@ class AnalysisSession:
                 return self._result(False, "INVALID_TRANSITION",
                                     "going back is only possible from BUILD_EVIDENCE..RUN_BACKTEST to an analysis "
                                     "state (LOAD_MARKET_DATA or later), before the risk gate", name="advance", args=args)
+            if j < i and to in self.unproductive_back_targets():
+                return self._result(False, "INVALID_TRANSITION",
+                                    f"the last time the analysis went back to {to}, nothing new was produced there; "
+                                    f"go on instead: {self.legal_advance_targets()}", name="advance", args=args)
             # exit conditions apply when moving FORWARD; going back to gather more data must not require
             # finishing the state being left (moving forward again re-checks every exit condition)
             problem = self._exit_problem() if j > i else None
@@ -493,14 +570,31 @@ class AnalysisSession:
                 group, members = resolve_group(sector)
             except ValueError as ex:
                 return self._result(False, "BAD_ARGUMENTS", str(ex), name="select_universe", args=args)
+        notes = []
+        named = self.named["in_universe"]
+        if named:
+            # the stocks the question names are always the subject; the sector is only their peer group
+            added = [t for t in named if t not in focus]
+            if added:
+                notes.append(f"the question names {added}: they are analysed")
+            focus = list(dict.fromkeys(named + focus))
+            if members and not set(named) <= set(members):
+                uni = load_universe().set_index("ticker")["sector_group"]
+                own = sorted({uni[t] for t in named})
+                notes.append(f"sector {group} does not contain {[t for t in named if t not in members]}; peer group "
+                             f"= {'their own sector ' + own[0] if len(own) == 1 else 'none (different sectors)'}")
+                group, members = resolve_group(own[0]) if len(own) == 1 else (None, [])
         focus = focus or members
         if not focus:
             return self._result(False, "BAD_ARGUMENTS", "give tickers and/or a sector", name="select_universe",
                                 args=args)
         if len(focus) > 20:
             return self._result(False, "BAD_ARGUMENTS", "at most 20 focus tickers", name="select_universe", args=args)
-        notes = []
-        unknown = [t for t in focus if t not in known]
+        flagged = {i.get("ticker") for i in self.issues}
+        for t in self.named["unknown"]:
+            notes.append(f"the question names {t}, which is not in the study universe: the analysis will be "
+                         "ANALYSIS_UNSAFE")
+        unknown = [t for t in focus if t not in known and t not in flagged]
         for t in unknown:
             self.issues.append(quality._issue("UNKNOWN_TICKER_OR_NO_PRICES",
                                               f"{t} is not in the study universe (config/universe.csv)", ticker=t))
@@ -516,6 +610,9 @@ class AnalysisSession:
                                               f"requested period ends {e_req.date()}, after {config.AS_OF}"))
             notes.append(f"period end {e_req.date()} is after the analysis date {config.AS_OF}: ANALYSIS_UNSAFE")
         e = min(e_req, pd.Timestamp(config.AS_OF))
+        if self.question_date and e > pd.Timestamp(self.question_date):
+            e = pd.Timestamp(self.question_date)
+            notes.append(f"period end set to {self.question_date}, the date the question is asked at")
         if s > e:
             return self._result(False, "BAD_ARGUMENTS", f"start {s.date()} is after end {e.date()}",
                                 name="select_universe", args=args)
@@ -799,7 +896,8 @@ class AnalysisSession:
                 "educational_analytical_state": c.get("action"), "explanation": c.get("explanation"),
                 "forced_by_harness": c.get("forced"),
                 "committed_evidence": [{"eid": e["eid"], "source": f"{e['call_id']} {e['tool']} {e['path']}",
-                                        "value": e["value"], "label": e["label"]} for e in self.evidence.values()],
+                                        "value": e["value"], "meaning": e["meaning"], "label": e["label"]}
+                                       for e in self.evidence.values()],
                 "risk_gate": self.gate_report, "human_review": self.review_result,
                 "skipped_states": self.skipped, "disclaimer": DISCLAIMER}
 

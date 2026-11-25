@@ -200,15 +200,64 @@ SUPPORT_NEEDED = {
 }
 
 
+PERFORMANCE_LEAVES = ("cumulative_return", "win_rate", "sharpe", "max_drawdown", "avg_trade_net_return",
+                      "excess_vs_policy_rate", "real_return", "vs_xu100", "vs_policy_rate")
+BENCHMARK_FIELDS = ("benchmark_difference_vs_xu100_base_cost", "difference_vs_policy_rate_base_cost")
+
+
+def _is_performance_path(p: str) -> bool:
+    leaf = p.rsplit(".", 1)[-1]
+    return p in BENCHMARK_FIELDS or (leaf in PERFORMANCE_LEAVES and (p.startswith("scenarios.base.")
+                                                                     or p.startswith("variants[")))
+
+
+def _verifies(action: str, e: dict, c: dict) -> bool:
+    """Is committed item `e` (from call `c`) the HISTORICAL VERIFICATION of `action` (doc section 18: a pattern
+    is verified historically before a strong conclusion; section 25, E7: 'backtest ... outperformed benchmark
+    after costs')? The value may be good or bad: the contradiction rules judge it, this only requires that the
+    verification is in the committed set, so the explanation and the human reviewer see it."""
+    p = e["path"]
+    if action == "POTENTIAL_CATCH_UP_CANDIDATE":
+        return c["tool"] == "run_backtest" and _strategy_type(c) == "sector_catchup" and (
+            p.startswith("catchup_study.horizons.") or _is_performance_path(p))
+    if action == "TECHNICAL_REVERSAL_CANDIDATE":
+        return c["tool"] == "run_backtest" and _strategy_type(c) in ("technical_event", "variants") \
+            and _is_performance_path(p) and _backtest_supports(c)[0]
+    if action == "FUNDAMENTAL_IMPROVEMENT_CANDIDATE":   # post-disclosure reaction of improving quarters (section 14)
+        return c["tool"] == "calculate_fundamental_change" and p.startswith("group_comparison.IMPROVING.abn_vs_")
+    return False
+
+
+VERIFICATION_NEEDED = {
+    "POTENTIAL_CATCH_UP_CANDIDATE": "a result of the sector_catchup backtest (catchup_study.horizons.<h>.*, "
+                                    "scenarios.base.<metric> or the benchmark difference)",
+    "TECHNICAL_REVERSAL_CANDIDATE": "a performance result of the supporting technical_event/variants backtest "
+                                    "(scenarios.base.win_rate / cumulative_return / sharpe, a variant's result, or "
+                                    "benchmark_difference_vs_xu100_base_cost)",
+    "FUNDAMENTAL_IMPROVEMENT_CANDIDATE": "the historical price reaction after improving quarters "
+                                         "(group_comparison.IMPROVING.abn_vs_xu100_5d.mean or similar)",
+}
+
+
 def unsupported_candidates(evidence: dict, calls: dict) -> dict[str, list[dict]]:
-    """Candidates that the COMMITTED evidence does not support (doc section 25: the committed set is what
-    'actually justifies' the conclusion). A candidate needs at least one supporting committed value."""
+    """Candidates that the COMMITTED evidence does not justify (doc section 25: the committed set is what
+    'actually justifies' the conclusion). A candidate needs (1) at least one committed value that supports it
+    and (2) its historical verification in the committed set."""
     out = {}
+    items = [(e, calls[e["call_id"]]) for e in evidence.values() if e.get("call_id") in calls]
     for action, need in SUPPORT_NEEDED.items():
-        if not any(_supports(action, e, calls[e["call_id"]]) for e in evidence.values() if e.get("call_id") in calls):
-            out[action] = [_finding("COMMITTED_EVIDENCE_DOES_NOT_SUPPORT", action, "",
-                                    f"the committed evidence has no value that supports {action}: commit {need}, or "
-                                    "conclude without a candidate label", True)]
+        found = []
+        if not any(_supports(action, e, c) for e, c in items):
+            found.append(_finding("COMMITTED_EVIDENCE_DOES_NOT_SUPPORT", action, "",
+                                  f"the committed evidence has no value that supports {action}: commit {need}, or "
+                                  "conclude without a candidate label", True))
+        if not any(_verifies(action, e, c) for e, c in items):
+            found.append(_finding("VERIFICATION_NOT_COMMITTED", action, "",
+                                  f"the historical verification of {action} is not in the committed evidence: "
+                                  f"commit {VERIFICATION_NEEDED[action]}, or conclude without a candidate label",
+                                  True))
+        if found:
+            out[action] = found
     return out
 
 
