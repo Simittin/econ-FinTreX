@@ -625,7 +625,10 @@ class AnalysisSession:
                 group, members = resolve_group(sector)
             except ValueError as ex:
                 return self._result(False, "BAD_ARGUMENTS", str(ex), name="select_universe", args=args)
-        notes = []
+        # Issues of THIS selection: they replace the previous selection's issues only when the call succeeds,
+        # so a corrected re-selection (e.g. a wrong end date fixed) unblocks the session. Issues found in the
+        # question itself (no source: a date after the data, a named stock without data) are never removed.
+        notes, new_issues = [], []
         named = self.named["in_universe"]
         if named:
             # the stocks the question names are always the subject; the sector is only their peer group
@@ -641,9 +644,10 @@ class AnalysisSession:
                 group, members = resolve_group(own[0]) if len(own) == 1 else (None, [])
         focus = focus or members
         if outside:
-            self.issues.append(quality._issue("SECTOR_NOT_IN_UNIVERSE",
-                                              "the sector the question asks about is not in the study universe "
-                                              "(config/universe.csv): there are no peer data for it"))
+            new_issues.append(quality._issue("SECTOR_NOT_IN_UNIVERSE",
+                                             "the sector the question asks about is not in the study universe "
+                                             "(config/universe.csv): there are no peer data for it",
+                                             source="select_universe"))
             notes.append("the question's sector is not in the study universe: the analysis will be ANALYSIS_UNSAFE")
         elif not focus:
             return self._result(False, "BAD_ARGUMENTS", "give tickers and/or a sector", name="select_universe",
@@ -651,14 +655,16 @@ class AnalysisSession:
         if len(focus) > self.cfg.max_focus_tickers:
             return self._result(False, "BAD_ARGUMENTS", f"at most {self.cfg.max_focus_tickers} focus tickers",
                                 name="select_universe", args=args)
-        flagged = {i.get("ticker") for i in self.issues}
+        from_question = [i for i in self.issues if i.get("source") != "select_universe"]
+        flagged = {i.get("ticker") for i in from_question}             # already an issue of the question itself
         for t in self.named["unknown"]:
             notes.append(f"the question names {t}, which is not in the study universe: the analysis will be "
                          "ANALYSIS_UNSAFE")
         unknown = [t for t in focus if t not in known and t not in flagged]
         for t in unknown:
-            self.issues.append(quality._issue("UNKNOWN_TICKER_OR_NO_PRICES",
-                                              f"{t} is not in the study universe (config/universe.csv)", ticker=t))
+            new_issues.append(quality._issue("UNKNOWN_TICKER_OR_NO_PRICES",
+                                             f"{t} is not in the study universe (config/universe.csv)", ticker=t,
+                                             source="select_universe"))
             notes.append(f"{t} is not in the study universe: the analysis will be ANALYSIS_UNSAFE")
         try:
             s = pd.Timestamp(start or config.ANALYSIS_START)
@@ -667,35 +673,36 @@ class AnalysisSession:
             return self._result(False, "BAD_ARGUMENTS", f"dates must be YYYY-MM-DD: {ex}", name="select_universe",
                                 args=args)
         # an unanswerable question (a date after the data, a stock without data) takes the short safe path:
-        # its dates need no declaration
-        if (self.date_spans or question_dates) and not self.blocked:
-            if question_dates is None and not self.cfg.enforce_states:
-                read = None                             # reduced configurations: the dates given, unverified
-            else:
+        # its dates need no declaration. What the dates give is kept only if this selection succeeds.
+        q_date, q_start, q_days, read = None, None, [], None
+        unanswerable = any(i["severity"] in ("HARD_BLOCK", "ANALYSIS_UNSAFE") for i in from_question)
+        if (self.date_spans or question_dates) and not unanswerable:
+            if question_dates is not None or self.cfg.enforce_states:  # reduced configurations: dates unverified
                 problem, read = self._read_dates(question_dates, date_role)
                 if problem:
                     return self._result(False, "BAD_ARGUMENTS", problem, name="select_universe", args=args)
-            if read:
-                analysis, q_start, days, note = read
-                e_req = pd.Timestamp(analysis)
-                self.question_date = analysis if analysis <= config.AS_OF else None
-                self.question_start, self.question_days = q_start, days
-                notes.append(note)
-                if not start and q_start:
-                    s = pd.Timestamp(q_start)
+        if read:
+            analysis, q_start, q_days, note = read
+            e_req = pd.Timestamp(analysis)
+            q_date = analysis if analysis <= config.AS_OF else None
+            notes.append(note)
         if e_req > pd.Timestamp(config.AS_OF):
-            self.issues.append(quality._issue("LOOKAHEAD_DATE_AFTER_AS_OF",
-                                              f"requested period ends {e_req.date()}, after {config.AS_OF}"))
+            new_issues.append(quality._issue("LOOKAHEAD_DATE_AFTER_AS_OF",
+                                             f"requested period ends {e_req.date()}, after {config.AS_OF}",
+                                             source="select_universe"))
             notes.append(f"period end {e_req.date()} is after the analysis date {config.AS_OF}: ANALYSIS_UNSAFE")
-        if not start and self.question_start:
-            s = pd.Timestamp(self.question_start)
+        if not start and q_start:
+            s = pd.Timestamp(q_start)
         e = min(e_req, pd.Timestamp(config.AS_OF))
-        if self.question_date and e > pd.Timestamp(self.question_date):
-            e = pd.Timestamp(self.question_date)
-            notes.append(f"period end set to {self.question_date}, the date the question is asked at")
+        if q_date and e > pd.Timestamp(q_date):
+            e = pd.Timestamp(q_date)
+            notes.append(f"period end set to {q_date}, the date the question is asked at")
         if s > e:
             return self._result(False, "BAD_ARGUMENTS", f"start {s.date()} is after end {e.date()}",
                                 name="select_universe", args=args)
+        # the selection succeeded: its issues and its reading of the question's dates replace the previous ones
+        self.issues = from_question + new_issues
+        self.question_date, self.question_start, self.question_days = q_date, q_start, q_days
         self.universe = {"tickers": focus, "sector_group": group, "peers": members}
         self.period = {"start": str(s.date()), "end": str(e.date())}
         self.store.update_session(self.id, universe=self.universe, period=self.period)

@@ -72,7 +72,8 @@ def test_offered_schemas_carry_every_closed_set(tmp_path):
     ch = tools.param_choices(TICKERS)
     seen = set()
     for state in ("SELECT_UNIVERSE", "LOAD_MARKET_DATA", "CALCULATE_TECHNICALS", "RUN_SECTOR_RELATIVE_ANALYSIS",
-                  "RUN_PATTERN_AND_REVERSAL_ANALYSIS", "LOAD_FUNDAMENTALS", "LOAD_MACRO_CONTEXT"):
+                  "RUN_PATTERN_AND_REVERSAL_ANALYSIS", "LOAD_FUNDAMENTALS", "LOAD_MACRO_CONTEXT",
+                  "LOAD_NEWS_AND_SPEECH_CONTEXT"):
         s.state = state                                  # only to list the functions offered in each state
         for f in offered_functions(s):
             for p, spec in f["function"]["parameters"]["properties"].items():

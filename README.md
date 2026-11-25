@@ -21,7 +21,7 @@ Seçilmiş 30 BIST 100 hissesi için **eğitim amaçlı** bir finansal araştır
 | 3 | Makro (EVDS, TCMB, FRED), veri kalitesi ve risk kapısı, sermaye artırımı fiyat düzeltmeleri | ✅ |
 | 4a | 15 MCP aracı ([tools.py](bist_harness/tools.py)) ve MCP sunucusu ([mcp_server.py](mcp_server.py)) | ✅ |
 | 4b | Harness ([bist_harness/harness](bist_harness/harness)): 17 adım ve araç izinleri, kanıt paketi, açıklama denetimi, risk kapısı, karar kaydı ve replay (SQLite), insan onayı, deney anahtarları B–E. Bkz. 6a | ✅ |
-| 4c | Haber katmanı (önerilen kaynak: KAP bildirimleri; onay bekliyor) ve konuşma katmanı (hocanın video listesi bekleniyor) | ⏳ |
+| 4c | Haber katmanı: KAP bildirimleri ([news.py](bist_harness/news.py)) ✅ · Konuşma katmanı (hocanın video listesi bekleniyor) ⏳ · Varyant E haber filtresi (KAP risk vetosu) ✅ | kısmen |
 | 4d | Strateji varyantları A–E (doküman 29. bölüm) | ⏳ |
 | 5 | İnce ayar verisi (soru → araç çağrısı → araç çıktısı → açıklama), QLoRA, Ollama ile yerel çalıştırma | ⏳ |
 | 6 | Harness deneyleri A–E, temel model ile ince ayarlı modelin karşılaştırması, raporlar, demo | ⏳ |
@@ -140,7 +140,7 @@ tests/                    88 test: look-ahead, formüller, temel veri, makro, ka
 | Temel veriler | **KAP**: orijinal XBRL rakamları ve yayın zamanı | `data/fundamentals/*.parquet` (türetilmiş) | `kap.build_kap_index("<kapdata klasörü>")`. Ham KAP verisi (~2,5 GB JSONL) **repoda değil**, proje sahibinde |
 | Makro | EVDS (`evds3.tcmb.gov.tr/igmevdsms-dis/`), TCMB 1 hafta repo sayfası, FRED | `data/macro/*.parquet` | `macro.fetch_macro_snapshot()`; `.env` içinde `EVDS_API_KEY` gerekir |
 | Sermaye artırımı düzeltmeleri | KAP bildirimleri | `config/corporate_actions.csv` | Elle; yeni bir sıçrama bulunursa KAP oranıyla eklenir |
-| Haber | (önerilen) KAP bildirimleri | — | ⏳ |
+| Haber | KAP bildirimleri (resmî, herkese açık): yayın zamanı, olay kategorisi, KAP numarası | `data/news/kap_news.parquet` (~55 bin olay, 98 hisse) | `news.build_news_index("<kapdata klasörü>")` |
 | Konuşma/video | Hocanın onayladığı videolar | — | ⏳ |
 
 - **`.env` hiçbir zaman commit edilmez** (`.gitignore`'da). İçinde tek satır olmalı: `EVDS_API_KEY=...`.
@@ -165,7 +165,7 @@ tests/                    88 test: look-ahead, formüller, temel veri, makro, ka
 | `get_fundamental_metrics` | KAP'tan point-in-time çeyreklik metrikler, yayın zamanı, olay günü | 4 |
 | `calculate_fundamental_change` | Çeyreklik/yıllık değişim, **iyileşen çeyrek etiketi, açıklama sonrası anormal getiri (XU100 ve emsaller), grup karşılaştırması** | 4 |
 | `get_macro_context` | Kur, TÜFE, politika faizi, Fed; `ticker` verilirse **kur ile hisse ilişkisi** | 5 |
-| `get_news_events` | ⏳ Şimdilik `NOT_AVAILABLE` | — |
+| `get_news_events` | KAP bildirimleri: en yeni önce, olay kategorisi (CONTRACT_AWARD, INVESTMENT, M_AND_A, DIVIDEND, CREDIT_RATING, LITIGATION_REGULATION, …), kategori sayımları. Rutin idari bildirimler varsayılan olarak hariç. Bağlam kanıtıdır; fiyat yönü belirtmez, makro haber içermez | — |
 | `get_speech_features` | ⏳ Şimdilik `NOT_AVAILABLE` | — |
 | `run_backtest` | 4 maliyet senaryosu, Sharpe (politika faizine göre), maksimum düşüş, kazanma oranı, XU100 ve **politika faizi** farkı, **reel (TÜFE) getiri**, **walk-forward dilimleri**; `sector_catchup` için **isabet oranı, açığın kapanma oranı, yanlış pozitifler** | 1 |
 | `check_data_quality` | PASS / PASS_WITH_WARNINGS / INVESTIGATE / ANALYSIS_UNSAFE / HARD_BLOCK | hepsi |
@@ -302,9 +302,9 @@ Eşikler `quality.THRESHOLDS`, seviyeler `quality.SEVERITY` içinde.
 
 ## 10. Sıradaki işler
 
-0. **Ekip kararları (24.11.2026):** ileri getiri `end`'de kapanır ✅, politika faizi + reel getiri ✅, walk-forward ✅, holding/GYO/aracı kurum UNDETERMINED ✅ (bkz. 7. bölüm). Kalan: haber kaynağı KAP bildirimleri (önce ham KAP verisinde finansal rapor dışı bildirimler var mı bakılacak).
+0. **Ekip kararları (24.11.2026):** ileri getiri `end`'de kapanır ✅, politika faizi + reel getiri ✅, walk-forward ✅, holding/GYO/aracı kurum UNDETERMINED ✅ (bkz. 7. bölüm). Haber kaynağı KAP bildirimleri ✅ (ham KAP verisinde ~50 bin bildirim var; finansal rapor dışındakiler de dahil).
 1. **Harness ([4b]):** ✅ bkz. 6a. Model bağlantısı 5. adımda `session.step` / `session.observation` üzerinden yapılacak.
-2. **Haber ve konuşma:** `get_news_events` KAP bildirimlerine bağlanacak (onay bekliyor); video listesi bekleniyor.
+2. **Haber ve konuşma:** `get_news_events` KAP bildirimlerine bağlandı ✅. Varyant E = D + **haber risk vetosu** ✅ (ekip kararı 25.11.2026): sinyal gününün kapanışına kadarki son 5 seansta hissenin kendi KAP bildirimlerinde dava/düzenleme, faaliyet durması veya söylentiye cevap varsa sinyal elenir; sadece veto, yön tahmini yok. Kalan: video listesi.
 3. **Strateji varyantları A–E** ve aynı backtest metrikleriyle karşılaştırılması.
 4. **Model (5. adım):**
    - Temel model seçimi (1–8 milyar parametre; Qwen ailesi düşünülüyor).

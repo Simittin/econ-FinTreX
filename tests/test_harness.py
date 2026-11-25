@@ -176,6 +176,27 @@ def test_unknown_ticker_or_future_question_forces_analysis_unsafe(db):
     assert q.issues and q.issues[0]["code"] == "LOOKAHEAD_DATE_AFTER_AS_OF"
 
 
+def test_corrected_universe_selection_unblocks_the_session(db):
+    """A wrong first selection (date after AS_OF, stock outside the universe) must not block the analysis
+    for good once the model corrects it; a future date in the QUESTION itself stays blocking."""
+    s = AnalysisSession("EREGL için analiz", db_path=db)
+    s.step("advance")
+    assert s.step("select_universe", {"tickers": ["EREGL"], "end": "2026-12-31"})["ok"]
+    assert s.blocked and s.legal_actions() == ["ANALYSIS_UNSAFE"]
+    assert s.step("select_universe", {"tickers": ["EREGL"], "end": "2026-09-10"})["ok"]
+    assert not s.blocked
+    assert s.step("select_universe", {"tickers": ["ZZZZZ"]})["ok"] and s.blocked
+    assert s.step("select_universe", {"tickers": ["EREGL"]})["ok"] and not s.blocked
+    # a re-selection with bad arguments leaves the previous selection and its issues untouched
+    assert s.step("select_universe", {"tickers": ["ZZZZZ"], "start": "2026-09-01", "end": "2026-01-01"})["code"] \
+        == "BAD_ARGUMENTS"
+    assert not s.blocked and s.universe["tickers"] == ["EREGL"]
+    q = AnalysisSession("THYAO 2026-10-15 tarihinde nasıl?", db_path=db)
+    q.step("advance")
+    q.step("select_universe", {"tickers": ["THYAO"], "end": "2026-09-10"})
+    assert q.blocked                                                       # the question's own date stays
+
+
 def test_tool_call_with_a_future_date_is_refused(db):
     s = AnalysisSession("q", db_path=db)
     s.step("advance")

@@ -31,21 +31,21 @@ CALLS = [
     ("find_support_resistance", {"ticker": "ASELS"}),
     ("get_stock_history", {"ticker": "ASELS"}),
     ("get_index_history", {}),
+    ("get_news_events", {"ticker": "THYAO", "start": "2026-06-01"}),
 ]
 
 
 def raw_paths(x, p=""):
     """Every leaf path of an output, in the evidence path syntax, without any filter."""
     if isinstance(x, dict) and set(x) == {"columns", "rows"}:
-        for r in x["rows"]:
-            yield from raw_paths(dict(zip(x["columns"], r)), f"{p}[{x['columns'][0]}={r[0]}]")
+        for i, r in enumerate(x["rows"]):
+            yield from raw_paths(dict(zip(x["columns"], r)), f"{p}[{i}]")
     elif isinstance(x, dict):
         for k, v in x.items():
             yield from raw_paths(v, f"{p}.{k}" if p else str(k))
     elif isinstance(x, list) and x and all(isinstance(i, dict) for i in x):
-        key = next((k for k in ("ticker", "period", "variant", "day", "start", "eid") if k in x[0]), None)
         for i, item in enumerate(x):
-            yield from raw_paths(item, f"{p}[{key}={item[key]}]" if key else f"{p}[{i}]")
+            yield from raw_paths(item, f"{p}[{i}]")
     else:
         yield p
 
@@ -187,3 +187,21 @@ def test_gate_findings_are_grouped_by_code_so_none_is_cut():
     issues = [{"code": "OUTLIER_DOMINATES", "detail": f"o{i}"} for i in range(6)] + \
              [{"code": "INCOMPLETE_HORIZONS", "detail": "2026/Q2 20d"}]
     assert _by_code(issues) == ["OUTLIER_DOMINATES x6: o0", "2026/Q2 20d"]
+
+
+def test_every_shown_path_selects_exactly_one_value():
+    """Observed: news rows were named by their publication time, which two disclosures can share; a path that
+    matches two rows cannot be committed. Every path offered to the model must resolve."""
+    from bist_harness.harness.evidence import resolve
+    for tool, args in CALLS:
+        out = tools.REGISTRY[tool](**args)
+        for ln in path_preview(out, PREVIEW_LINES.get(tool, 6), tool):
+            path = ln.split(" = ", 1)[0]
+            resolve(out, path)                                   # raises if the path names 0 or 2+ rows
+
+
+def test_the_model_sees_the_news_themselves():
+    shown = _shown("get_news_events", {"ticker": "THYAO", "start": "2026-06-01"})
+    assert any(p.startswith("events[") and p.endswith(".summary") for p in shown)   # what the disclosure says
+    assert any(p.startswith("events[") and p.endswith(".category") for p in shown)
+

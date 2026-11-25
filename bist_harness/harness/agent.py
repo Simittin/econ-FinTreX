@@ -368,6 +368,20 @@ def _discriminating(focus: dict | None, paths: list[str]) -> dict | None:
     return out
 
 
+def _row_key(rows: list[dict], columns: list[str]) -> str | None:
+    """The column that names a row in a path ('[period=2026/Q2]'): the first one whose values are distinct, so
+    that the path selects exactly ONE row (observed: news rows named by their publication time, which two
+    disclosures can share; false_positive_examples named by a ticker that occurs twice). Identifier-like values
+    (text, whole numbers) are preferred; None when no column is distinct (rows are then named by position)."""
+    def distinct(c):
+        vals = [r.get(c) for r in rows]
+        return all(isinstance(v, (str, int, float)) and not isinstance(v, bool) for v in vals) and \
+            len({str(v) for v in vals}) == len(vals)
+    cols = [c for c in columns if all(c in r for r in rows) and distinct(c)]
+    named = [c for c in cols if all(isinstance(r[c], (str, int)) for r in rows)]
+    return (named or cols or [None])[0]
+
+
 def path_preview(output: dict, limit: int = 45, tool: str | None = None, focus: dict | None = None) -> list[str]:
     """'path = value' lines of a tool output, best first: the tool's result fields (RESULT_FIELDS) before other
     paths; among them, values about what the call and the question ask for (focus, see preview_focus) first;
@@ -382,16 +396,21 @@ def path_preview(output: dict, limit: int = 45, tool: str | None = None, focus: 
         if isinstance(x, dict) and any(k in NOISE_KEYS for k in x) and p:
             x = {k: v for k, v in x.items() if k not in NOISE_KEYS}
         if isinstance(x, dict) and set(x) == {"columns", "rows"}:
-            key = x["columns"][0]
-            # a table ordered by time (quarters, dates) is shown newest first: when the limit cuts, the oldest
-            # rows go, never the latest (observed: only EREGL 2025/Q3 shown, 2026/Q2 hidden). Any other table is
+            dict_rows = [dict(zip(x["columns"], r, strict=False)) for r in x["rows"]]
+            key = _row_key(dict_rows, x["columns"]) if x["rows"] else None
+            # a table whose rows are named by a time (quarters, dates) is shown newest first, whatever order the
+            # tool used: when the limit cuts, the oldest rows go, never the latest (observed: only EREGL 2025/Q3
+            # shown, 2026/Q2 hidden; news, already newest first, were reversed to oldest first). Any other table is
             # shown in the tool's own order (support/resistance levels come strongest first; reversing it showed
             # the weakest, farthest level)
-            timed = all(isinstance(r[0], str) and (E._PERIOD.fullmatch(r[0]) or E._ISO.match(r[0]))
-                        for r in x["rows"]) and x["rows"]
-            for r in (reversed(x["rows"]) if timed else x["rows"]):
-                row = {c: v for c, v in zip(x["columns"], r, strict=False) if c != key}
-                walk(row, f"{p}[{key}={r[0]}]", depth + 1)
+            timed = bool(key) and all(isinstance(r[key], str) and (E._PERIOD.fullmatch(r[key]) or E._dates_in(r[key]))
+                                      for r in dict_rows)
+            order = list(enumerate(dict_rows))
+            if timed:
+                order.sort(key=lambda t: str(t[1][key]), reverse=True)
+            for i, row in order:
+                where = f"{p}[{key}={row[key]}]" if key else f"{p}[{i}]"
+                walk({c: v for c, v in row.items() if c != key}, where, depth + 1)
             return
         if isinstance(x, dict):
             for k, v in x.items():
@@ -401,7 +420,7 @@ def path_preview(output: dict, limit: int = 45, tool: str | None = None, focus: 
             return
         if isinstance(x, list):
             if x and all(isinstance(i, dict) for i in x):
-                key = next((k for k in ("ticker", "period", "variant", "day", "start", "eid") if k in x[0]), None)
+                key = _row_key(x, list(x[0]))
                 for i, item in enumerate(x):
                     if key:
                         walk({k: v for k, v in item.items() if k != key}, f"{p}[{key}={item[key]}]", depth + 1)
