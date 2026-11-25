@@ -95,7 +95,7 @@ def test_evidence_value_is_read_from_the_tool_output(db):
     bad = s.step("commit_evidence", {"call_id": cid, "path": "windows.20d.peers[ticker=ZZZ].return"})
     assert bad["code"] == "EVIDENCE_PATH_ERROR" and "BIMAS" in bad["detail"]     # lists the valid choices
     label = s.step("commit_evidence", {"call_id": cid, "path": "windows.20d.most_lagging", "label": "lag of 42.7%"})
-    assert label["code"] == "EVIDENCE_LABEL_NUMBER"
+    assert label["code"] == "BAD_ARGUMENTS"                       # the model writes no label: the harness does
     assert s.step("commit_evidence", {"call_id": "C1", "path": "windows"})["code"] == "EVIDENCE_PATH_ERROR"
 
 

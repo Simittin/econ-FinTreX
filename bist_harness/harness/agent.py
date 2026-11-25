@@ -24,13 +24,10 @@ import urllib.request
 from pathlib import Path
 
 from .. import config, tools
-from .session import AnalysisSession, _clean_args
-from .states import ACTIONS, DEFAULT_DB, MANDATORY, STATES, HarnessConfig
+from ..tools import ENVELOPE_KEYS, NOISE_KEYS, PREVIEW_LINES, RESULT_FIELDS
+from .session import AnalysisSession
+from .states import ACTIONS, DEFAULT_DB, NOT_EVIDENCE_TOOLS, STATES, HarnessConfig
 
-STUCK_PATIENCE = 4
-NO_PROGRESS_TURNS = 6         # model turns without anything new before the runner moves forward (any loop)
-CALLS_PER_STATE = 3           # successful tool calls per state before the runner moves on (grows with tickers)
-from .store import dumps
 
 ROLES = {
     "ORCHESTRATOR": ("Financial Orchestrator Agent",
@@ -80,7 +77,7 @@ ACTION_DOCS = {
                      "backtest, gate and conclusion are always visited.",
     "commit_evidence": "Commit ONE value of a tool output as evidence: `call_id` (e.g. 'C3') and `path` copied from "
                        "the PATHS list (e.g. 'windows.20d.peers[ticker=MAVI].lag_vs_sector_median'). The harness reads "
-                       "the value. Optional `label` describes it without numbers.",
+                       "the value and records what it means.",
     "preview_strategy": "Optional: validate a strategy `spec` before backtesting, e.g. {'type': 'sector_catchup', "
                         "'sector': 'Perakende', 'hold': 10}. If you do not need it, call advance.",
     "conclude": f"Final educational state `action` (one of {ACTIONS}) and `explanation`. The explanation cites the "
@@ -193,23 +190,21 @@ def offered_functions(s: AnalysisSession) -> list[dict]:
                 # only (call, path) pairs that exist: one alternative per call with that call's listed paths
                 # (qwen2.5:7b invented 'lag_vs_xu100' 8 times although the error listed the real fields)
                 alts = [{"type": "object", "additionalProperties": False, "required": ["call_id", "path"],
-                         "properties": {"call_id": {"const": cid}, "path": {"type": "string", "enum": paths},
-                                        "label": {"type": "string", "maxLength": TEXT_LIMITS["label"]}}}
+                         "properties": {"call_id": {"const": cid}, "path": {"type": "string", "enum": paths}}}
                         for cid, paths in evidence_paths(s) if paths]
                 if alts:
                     f["function"]["x_arguments_any_of"] = alts
             if a == "commit_evidence" and len(s.evidence) >= s.cfg.max_evidence_items:
                 continue                    # evidence limit reached: not offered any more (harness refuses too)
             # free-text fields get a length limit: constrained decoding of an unbounded string let qwen2.5:7b
-            # write one label for more than 10 minutes (timeout)
+            # write one text field for more than 10 minutes (timeout)
             for p, spec in f["function"]["parameters"]["properties"].items():
-                if spec.get("type") == "string" and "enum" not in spec and p in TEXT_LIMITS:
-                    spec["maxLength"] = TEXT_LIMITS[p]
+                if spec.get("type") == "string" and "enum" not in spec and p in s.cfg.text_limits:
+                    spec["maxLength"] = s.cfg.text_limits[p]
             out.append(f)
     return out
 
 
-TEXT_LIMITS = {"label": 120, "reason": 200, "explanation": 1500}
 
 
 def evidence_paths(s: AnalysisSession) -> list[tuple[str, list[str]]]:
@@ -254,59 +249,6 @@ def function_catalogue(functions: list[dict]) -> str:
 
 
 # ----------------------------------------------------------------------------- what the model sees
-# Lines of PATHS per tool (answering tools first) and keys that are never useful evidence. The whole PATHS block
-# is also capped: a small model with an 8k context loses the function-call format when the prompt overflows
-# (observed with qwen2.5:7b at ~6.6k tokens of PATHS).
-PATH_LINES = {"run_backtest": 22, "rank_sector_relative_strength": 12, "detect_reversal_events": 20,
-              "test_weekday_pattern": 18, "calculate_fundamental_change": 22, "get_fundamental_metrics": 18,
-              "calculate_indicators": 10, "get_macro_context": 8, "find_support_resistance": 8,
-              "get_stock_history": 4, "get_index_history": 4}
-NOT_EVIDENCE_TOOLS = {"check_data_quality", "build_evidence_bundle"}
-NOISY_KEYS = {"money", "execution", "spec", "trades_sample", "members", "sources", "config", "weekday_table",
-              "incomplete_dates", "episode_dates", "counting_rule", "success_rule", "rule", "notes", "change_rule",
-              "causality_note", "units", "source", "interpretation_rule", "multiple_testing_note", "last_bars",
-              "cost_assumptions_per_side", "improvement_rule", "growth_basis_note", "peers_list"}
-# Keys hidden only at the top of an output. "base" there is the variants' strategy definition; deeper down,
-# scenarios.base is the backtest result after the base costs and must stay visible.
-TOP_LEVEL_SKIP = {"tool", "inputs", "as_of", "warnings", "base"}
-PATHS_CHAR_BUDGET = 7500
-
-# The fields that carry each tool's RESULT, shown first in PATHS (tool-level knowledge, not tied to a question).
-# Without this, shallow but secondary fields crowd out the answer (observed: the catch-up hit rate of a
-# sector_catchup backtest was never shown, the model committed the XU100 difference instead).
-RESULT_FIELDS = {
-    "run_backtest": [r"^catchup_study\.horizons\.\w+\.(hit_rate_outperformed_peers|gap_closed_rate|n_complete|"
-                     r"false_positive_rate|mean_relative_return)$", r"^variants\[.*\]\.(n_trades|cumulative_return|win_rate|vs_xu100)$", r"^best_with_enough_trades",
-                     r"^n_trades$", r"^scenarios\.base\.(cumulative_return|win_rate|sharpe|max_drawdown|"
-                     r"excess_vs_policy_rate|real_return)$", r"^benchmark_difference_vs_xu100_base_cost$",
-                     r"^difference_vs_policy_rate_base_cost$", r"^walk_forward\.folds_beating"],
-    "rank_sector_relative_strength": [r"most_lagging$", r"sector_median_return$", r"sector_strong$",
-                                      r"\.(lag_vs_sector_median|is_laggard|return)$", r"xu100_return$"],
-    # doc sections 8 and 13: event count, bounce/failure count, reversal strength over 1/3/5/10 days, single vs
-    # combined conditions, events whose forward window is not complete yet
-    "detect_reversal_events": [r"^n_episodes$", r"^n_event_days$", r"^conditions\.ALL\.(success_rate_5d|success_5d|"
-                               r"failure_5d|n_complete|n_incomplete|mean_strength_5d)$", r"^expected_direction$",
-                               r"^conditions\.[^.]+\.(success_rate_5d|n_complete)$",
-                               r"^conditions\.ALL\.horizons\.\w+\.mean_reversal_strength$"],
-    "test_weekday_pattern": [r"^verdict$", r"^periods\.\w+\.(p_outcome_given_condition|p_outcome_unconditional|"
-                             r"binomial_p_value|n_condition|cond_mean_hold_return)$", r"net_mean_after_costs\.base$",
-                             r"^periods\.\w+\.by_regime\.(stable_across_regimes|\w+\.(edge|p_outcome_given_condition|"
-                             r"n_condition))$"],
-    "calculate_fundamental_change": [r"^company_type$", r"^counts\.", r"^quarters\[.*\]\.label$",
-                                     r"^group_comparison\.(IMPROVING|NOT_IMPROVING)\.abn_vs_xu100_(5|20)d\.mean$",
-                                     r"^fundamental_x_technical\.[^.]+\.abn_vs_xu100_5d\.mean$",
-                                     r"^quarters\[.*\]\.technical_state$", r"^quarters\[.*\]\.abn_vs_(xu100|peers)_(1|5|20)d$",
-                                     r"^group_comparison\.\w+\.abn_vs_(xu100|peers)_(5|20)d\.mean$",
-                                     r"^fundamental_x_technical\.[^.]+\.abn_vs_xu100_20d\.mean$", r"^changes\["],
-    "get_fundamental_metrics": [r"^company_type$", r"^quarters\["],
-    "calculate_indicators": [r"^states\.", r"^price_vs\.", r"^values\.(rsi|close|kama|supertrend|bb_lower|bb_upper)$"],
-    "get_macro_context": [r"change_pct$", r"latest_yoy_inflation$", r"policy_rate\.at_period_end$",
-                          r"fed_target_range\.at_period_end", r"real_policy_rate",
-                          r"fx_stock_relationship\.(same_period|next_period)\.(correlation|p_value)$"],
-    "find_support_resistance": [r"^levels\[\d\]\.(level|type|touch_count|strength|distance_pct)$", r"^last_close$"],
-    "get_stock_history": [r"^period_return$", r"^last_close$", r"^(first|last)_date$"],
-    "get_index_history": [r"^period_return$", r"^last_close$"],
-}
 
 
 def path_preview(output: dict, limit: int = 45, tool: str | None = None) -> list[str]:
@@ -317,19 +259,19 @@ def path_preview(output: dict, limit: int = 45, tool: str | None = None) -> list
     def walk(x, p, depth):
         if len(lines) >= 600 or depth > 5:
             return
-        if isinstance(x, dict) and any(k in NOISY_KEYS for k in x) and p:
-            x = {k: v for k, v in x.items() if k not in NOISY_KEYS}
+        if isinstance(x, dict) and any(k in NOISE_KEYS for k in x) and p:
+            x = {k: v for k, v in x.items() if k not in NOISE_KEYS}
         if isinstance(x, dict) and set(x) == {"columns", "rows"}:
             rows = x["rows"]
             key = x["columns"][0]
             # newest row first: when the line limit cuts the preview, the oldest rows go, never the latest
             # (observed: the 10-line limit showed only EREGL 2025/Q3 and hid the latest quarter 2026/Q2)
             for r in reversed(rows[-4:]):
-                walk(dict(zip(x["columns"], r)), f"{p}[{key}={r[0]}]", depth + 1)
+                walk(dict(zip(x["columns"], r, strict=False)), f"{p}[{key}={r[0]}]", depth + 1)
             return
         if isinstance(x, dict):
             for k, v in x.items():
-                if (p == "" and k in TOP_LEVEL_SKIP) or k in NOISY_KEYS:
+                if (p == "" and k in ENVELOPE_KEYS) or k in NOISE_KEYS:
                     continue
                 walk(v, f"{p}.{k}" if p else str(k), depth + 1)
             return
@@ -380,11 +322,11 @@ def listed_calls(s: AnalysisSession) -> list[tuple[dict, list[str] | None]]:
     out, used = [], 0
     calls = [c for c in s.calls.values() if c["status"] == "ok" and c["tool"] not in NOT_EVIDENCE_TOOLS
              and c["output"].get("status") != "NOT_AVAILABLE"]
-    calls.sort(key=lambda c: (-PATH_LINES.get(c["tool"], 6), -int(c["call_id"][1:])))
+    calls.sort(key=lambda c: (-PREVIEW_LINES.get(c["tool"], 6), -int(c["call_id"][1:])))
     for c in calls:
-        lines = path_preview(c["output"], PATH_LINES.get(c["tool"], 6), c["tool"])
+        lines = path_preview(c["output"], PREVIEW_LINES.get(c["tool"], 6), c["tool"])
         size = sum(len(ln) + 40 for ln in lines)
-        if used + size > PATHS_CHAR_BUDGET:
+        if used + size > s.cfg.paths_char_budget:
             out.append((c, None))
             continue
         out.append((c, lines))
@@ -408,11 +350,6 @@ def paths_block(s: AnalysisSession) -> list[str]:
     return out
 
 
-def _language(question: str) -> str:
-    tr = re.search(r"[ğüşıöçĞÜŞİÖÇ]|\b(ve|mi|mı|var|nasıl|hangi|hisse|sektör|bilanço)\b", question, re.IGNORECASE)
-    return "Turkish" if tr else "English"
-
-
 def system_prompt(s: AnalysisSession) -> str:
     title, task = ROLES[STATE_ROLE[s.state]]
     return (
@@ -425,7 +362,7 @@ def system_prompt(s: AnalysisSession) -> str:
         "4. Right after select_universe, call plan_analysis with only the analysis states the question needs; "
         "then `advance` moves through the plan. Make one or two calls per state, then advance.\n"
         "5. Evidence = commit_evidence(call_id, path) with a path copied from PATHS; the harness reads the value.\n"
-        f"6. The conclusion `action` is one of {ACTIONS}. The explanation is written in {_language(s.question)} and "
+        f"6. The conclusion `action` is one of {ACTIONS}. The explanation is written in the language of the question and "
         "answers EVERY part of the question in order, each part with the evidence id that supports it (E1, E2, "
         "...); if no evidence answers a part, say so. Use only numbers and dates of committed evidence; a ratio "
         "may be written as a percentage (0.1126 -> 11.26%), with the precision it has or rounded.\n"
@@ -466,141 +403,52 @@ def user_message(s: AnalysisSession, last: dict | None, recent: list[str], nudge
 class OllamaClient:
     """Minimal client of a local Ollama server (no network beyond localhost, no extra dependency).
 
-    mode="structured" (default): the output is constrained to call_schema(functions) (Ollama `format`), so it
-    is always one well-formed call of an offered function. mode="tools": the model's native tool calling,
-    with text fallbacks; kept to compare models and for models without structured outputs."""
+    The output is constrained to call_schema(functions) (Ollama `format`): it is always one well-formed call
+    of an offered function, so no text parsing or repair is needed."""
 
     def __init__(self, model: str = "qwen2.5:7b", host: str = "http://127.0.0.1:11434", num_ctx: int = 8192,
-                 temperature: float = 0.0, seed: int = 0, timeout: int = 180, mode: str = "structured",
-                 num_predict: int = 700):
-        if mode not in ("structured", "tools"):
-            raise ValueError("mode must be 'structured' or 'tools'")
-        self.model, self.host, self.timeout, self.mode = model, host.rstrip("/"), timeout, mode
+                 temperature: float = 0.0, seed: int = 0, timeout: int = 180, num_predict: int = 700):
+        self.model, self.host, self.timeout = model, host.rstrip("/"), timeout
         # num_predict caps one answer (a call with a ~1500-character explanation fits); without it a model can
         # keep generating until the timeout
         self.options = {"temperature": temperature, "seed": seed, "num_ctx": num_ctx, "num_predict": num_predict}
 
     def chat(self, messages: list[dict], functions: list[dict]) -> dict:
-        payload = {"model": self.model, "messages": messages, "stream": False, "options": self.options}
-        if self.mode == "structured":
-            msgs = [dict(m) for m in messages]
-            msgs[0]["content"] += "\n\n" + function_catalogue(functions)
-            payload.update(messages=msgs, format=call_schema(functions))
-        else:
-            payload["tools"] = [{**f, "function": {k: v for k, v in f["function"].items() if not k.startswith("x_")}}
-                                for f in functions]
+        msgs = [dict(m) for m in messages]
+        msgs[0]["content"] += "\n\n" + function_catalogue(functions)
+        payload = {"model": self.model, "messages": msgs, "stream": False, "options": self.options,
+                   "format": call_schema(functions)}
         # exactly what the model received, for the transcript (training data must match inference input)
-        sent = {"mode": self.mode, "messages": payload["messages"], "format": payload.get("format"),
-                "tools": payload.get("tools")}
+        sent = {"mode": "structured", "messages": msgs, "format": payload["format"]}
         req = urllib.request.Request(f"{self.host}/api/chat", data=json.dumps(payload).encode(),
                                      headers={"Content-Type": "application/json"})
         t0 = time.time()
         with urllib.request.urlopen(req, timeout=self.timeout) as r:
             res = json.loads(r.read())
         msg = res.get("message", {})
-        calls, parse = [], "native_tool_call"
-        if self.mode == "structured":
-            parse = "structured"
-            try:
-                obj = json.loads(msg.get("content") or "")
-                calls = [{"name": obj["name"], "arguments": obj.get("arguments", {})}]
-            except (ValueError, KeyError, TypeError):
-                parse = "structured_unparsed"
-        else:
-            calls = [{"name": c["function"]["name"], "arguments": c["function"].get("arguments", {})}
-                     for c in msg.get("tool_calls") or []]
+        calls, parse = [], "structured"
+        try:
+            obj = json.loads(msg.get("content") or "")
+            calls = [{"name": obj["name"], "arguments": obj.get("arguments", {})}]
+        except (ValueError, KeyError, TypeError):
+            parse = "structured_unparsed"
         return {"calls": calls, "content": msg.get("content", ""), "parse": parse, "sent": sent,
                 "seconds": round(time.time() - t0, 2),
                 "prompt_tokens": res.get("prompt_eval_count", 0), "output_tokens": res.get("eval_count", 0)}
 
 
-def _param_order(functions) -> dict[str, list[str]]:
-    out = {}
-    for f in functions or []:
-        if isinstance(f, str):
-            out[f] = []
-        else:
-            out[f["function"]["name"]] = list(f["function"]["parameters"]["properties"])
-    return out
-
-
-def python_style_calls(text: str, functions) -> list[tuple[str, dict]]:
-    """Calls written as text in Python syntax, e.g. commit_evidence("C7", "windows.20d.most_lagging") or
-    advance(to="RUN_BACKTEST", reason="..."). Parsed with ast and literal_eval only: nothing is executed.
-    Positional arguments follow the function's parameter order."""
-    import ast
-    params = _param_order(functions)
-    out = []
-    for m in re.finditer(r"\b([a-z_]+)\s*\(", text or ""):
-        name = m.group(1)
-        if name not in params:
-            continue
-        depth, end = 0, None
-        for i in range(m.end() - 1, len(text)):
-            if text[i] == "(":
-                depth += 1
-            elif text[i] == ")":
-                depth -= 1
-                if depth == 0:
-                    end = i + 1
-                    break
-        if end is None:
-            continue
+def parse_call(reply: dict) -> tuple[str | None, dict | None]:
+    """The model's call from a structured reply; (None, None) when there is none."""
+    if not reply.get("calls"):
+        return None, None
+    c = reply["calls"][0]
+    args = c.get("arguments", {})
+    if isinstance(args, str):
         try:
-            node = ast.parse(text[m.start():end], mode="eval").body
-            pos = [ast.literal_eval(a) for a in node.args]
-            kw = {k.arg: ast.literal_eval(k.value) for k in node.keywords if k.arg}
-        except (SyntaxError, ValueError, TypeError, AttributeError):
-            continue
-        if len(pos) > len(params[name]) and params[name]:
-            continue
-        args = dict(zip(params[name], pos))
-        args.update(kw)
-        out.append((name, args))
-    return out
-
-
-def parse_calls(reply: dict, functions=None) -> list[tuple[str, dict | None]]:
-    """Every call the model expressed, in order: native tool calls, else a JSON object in the text, else
-    Python-style calls in the text, else a bare function name. The harness validates whatever is parsed."""
-    name, args = parse_call(reply, functions)
-    if reply.get("calls") or name is None:
-        return [(name, args)] if name else []
-    py = python_style_calls(reply.get("content") or "", functions)
-    return py or [(name, args)]
-
-
-def parse_call(reply: dict, offered=None) -> tuple[str | None, dict | None]:
-    """The model's single function call; falls back to a JSON object written in the text, then to Python-style
-    calls, then to a reply that is just the name of an offered function (small models often answer 'advance'
-    as text). The harness still validates whatever is parsed."""
-    if reply["calls"]:
-        c = reply["calls"][0]
-        args = c["arguments"]
-        if isinstance(args, str):
-            try:
-                args = json.loads(args)
-            except ValueError:
-                return c["name"], None
-        return c["name"], args
-    m = re.search(r"\{.*\}", reply.get("content") or "", re.DOTALL)
-    if m:
-        try:
-            obj = json.loads(m.group(0))
-            name = obj.get("name") or obj.get("function")
-            args = obj.get("arguments", obj.get("args", obj.get("parameters", {})))
-            if isinstance(name, str):
-                return name, args if isinstance(args, dict) else None
+            args = json.loads(args)
         except ValueError:
-            pass
-    py = python_style_calls(reply.get("content") or "", offered)
-    if py:
-        return py[0]
-    bare = re.sub(r"[`'\"*.()\s]", "", reply.get("content") or "")
-    for name in _param_order(offered):
-        if bare.lower() == name.lower():
-            return name, {}
-    return None, None
+            return c["name"], None
+    return c["name"], args
 
 
 def auto_review(decision: str = "ACCEPT"):
@@ -652,16 +500,9 @@ def run_agent(question: str, client, preset: str = "E", db_path=None, max_steps:
         llm["seconds"] += reply.get("seconds", 0)
         llm["prompt_tokens"] += reply.get("prompt_tokens", 0)
         llm["output_tokens"] += reply.get("output_tokens", 0)
-        candidates = parse_calls(reply, functions)
-        # how the call was obtained, so that harness repairs never hide the model's raw behaviour
-        mode = reply.get("parse") or ("native_tool_call" if reply.get("calls") else "text_fallback")
-        if not reply.get("calls") and candidates:
-            mode = "text_fallback"
+        name, args = parse_call(reply)
+        mode = reply.get("parse", "structured")
         llm["parse_modes"][mode] = llm["parse_modes"].get(mode, 0) + 1
-        # several calls written at once: take the first one that has not already succeeded in this state
-        fresh = [(n, a) for n, a in candidates
-                 if not (isinstance(a, dict) and (s.state, n, dumps(_clean_args(a))) in s._succeeded)]
-        name, args = (fresh or candidates or [(None, None)])[0]
         state_before = s.state
         # one transcript record per model turn, holding EXACTLY what the model received (messages as sent, with
         # the function catalogue, and the constrained-output schema or tool list) and what it answered.
@@ -670,7 +511,7 @@ def run_agent(question: str, client, preset: str = "E", db_path=None, max_steps:
                 "sent": reply.get("sent") or {"messages": messages, "format": None, "tools": functions},
                 "offered": [f["function"]["name"] for f in functions], "seconds": reply.get("seconds"),
                 "model_reply": {"content": reply.get("content", ""), "calls": reply.get("calls", [])}}
-        budget = max(CALLS_PER_STATE, len((s.universe or {}).get("tickers", [])) + 1)
+        budget = max(s.cfg.calls_per_state, len((s.universe or {}).get("tickers", [])) + 1)
         made = sum(1 for c in s.calls.values() if c["state"] == s.state and c["status"] == "ok")
         if name in tools.REGISTRY and made >= budget and s.cfg.enforce_states and s._exit_problem() is None:
             # call budget of this state reached and its requirements are met: the model's call is NOT run; the
@@ -697,13 +538,13 @@ def run_agent(question: str, client, preset: str = "E", db_path=None, max_steps:
             invalid_run = 0 if last["ok"] else invalid_run + 1
             recent.append(f"{name}->{last['code']}")
             transcript.append({**turn, "call": {"name": name, "arguments": args}, "executed": True,
-                               "code": last["code"], "train_ok": last["code"] == "OK" and mode != "text_fallback"})
+                               "code": last["code"], "train_ok": last["code"] == "OK" and mode == "structured"})
             if verbose:
                 print(f"[{last['state']:<32}] {name:<30} -> {last['code']}"
                       + (f": {str(last.get('detail'))[:90]}" if last.get("detail") else ""), flush=True)
         # General watchdog: whatever the loop looks like (repeats, invalid calls, going back and forth between
         # states), progress means a new successful call, new evidence, a state further than ever, or a new
-        # conclusion attempt. Without any for NO_PROGRESS_TURNS turns the runner moves forward, if the state's
+        # conclusion attempt. Without any for cfg.no_progress_turns turns the runner moves forward, if the state's
         # requirements are met (no harness rule is relaxed). Those turns are taken out of the training data
         # even when each step was individually OK (going back and forth is OK step by step, but must not be
         # learned).
@@ -711,7 +552,7 @@ def run_agent(question: str, client, preset: str = "E", db_path=None, max_steps:
                max(STATES.index(v) for v in s.visited), s.attempts)
         still = still + 1 if now == marker else 0
         marker = now
-        if still >= NO_PROGRESS_TURNS and s.cfg.enforce_states and s._exit_problem() is None \
+        if still >= s.cfg.no_progress_turns and s.cfg.enforce_states and s._exit_problem() is None \
                 and s.state not in ("GENERATE_EXPLANATION", "HUMAN_REVIEW", "LOG_AND_CLOSE"):
             for t in transcript[-still:]:
                 t["train_ok"], t["no_progress"] = False, True
@@ -720,7 +561,7 @@ def run_agent(question: str, client, preset: str = "E", db_path=None, max_steps:
             llm["runner_advances"] += 1
             still = 0
             continue
-        if invalid_run >= STUCK_PATIENCE and s.cfg.enforce_states and s._exit_problem() is None \
+        if invalid_run >= s.cfg.stuck_patience and s.cfg.enforce_states and s._exit_problem() is None \
                 and s.state not in ("GENERATE_EXPLANATION", "HUMAN_REVIEW", "LOG_AND_CLOSE"):
             # stuck in a state whose requirements are already met (optional, or mandatory without an unmet exit
             # condition): move on, logged as a runner step. No harness rule is relaxed by this.

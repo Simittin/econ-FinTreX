@@ -1,7 +1,6 @@
 """Agent loop over the harness with a scripted fake model (no Ollama needed)."""
 import json
 
-import pytest
 
 from bist_harness.harness import AnalysisSession
 from bist_harness.harness.agent import (ROLES, STATE_ROLE, auto_review, offered_functions, parse_call, path_preview,
@@ -77,15 +76,15 @@ def test_only_allowed_functions_are_offered(tmp_path):
     assert names == ["advance", "select_universe", "plan_analysis"]
     params = offered_functions(s)[1]["function"]["parameters"]
     assert params["properties"]["tickers"] == {"type": "array", "items": {"type": "string"}}
-    assert "Turkish" in system_prompt(AnalysisSession("Bankacılık sektörü nasıl?", db_path=tmp_path / "a.db"))
+    # the model reads the question's language itself (no word list deciding Turkish vs English)
+    assert "language of the question" in system_prompt(AnalysisSession("Bankacılık sektörü nasıl?",
+                                                                        db_path=tmp_path / "a.db"))
 
 
 def test_parse_call_and_path_preview():
     assert parse_call({"calls": [{"name": "advance", "arguments": '{"to": "X"}'}], "content": ""}) == ("advance",
                                                                                                        {"to": "X"})
-    assert parse_call({"calls": [], "content": 'ok <tool_call>{"name": "advance", "arguments": {}}</tool_call>'}) == \
-        ("advance", {})
-    assert parse_call({"calls": [], "content": "no json"}) == (None, None)
+    assert parse_call({"calls": [], "content": "no json"}) == (None, None)       # prose is never a call
     lines = path_preview({"tool": "x", "windows": {"20d": {"most_lagging": "MAVI",
                                                            "peers": [{"ticker": "MAVI", "lag": -0.1}]}}})
     assert "windows.20d.most_lagging = \"MAVI\"" in lines and "windows.20d.peers[ticker=MAVI].lag = -0.1" in lines
@@ -93,42 +92,18 @@ def test_parse_call_and_path_preview():
 
 def test_the_backtest_result_after_costs_is_offered():
     """Regression: 'base' was a noisy key everywhere, which hid scenarios.base (the result after the base
-    costs); the model could commit only n_trades from a backtest. Only the top-level 'base' (the strategy
-    definition of a variants output) is hidden."""
+    costs); the model could commit only n_trades from a backtest. The strategy definition echoed by every
+    backtest output (including variants) is 'spec', a noise key; 'base' is never special."""
     bt = {"tool": "run_backtest", "n_trades": 13, "scenarios": {"zero": {"win_rate": 0.7}, "base": {"win_rate": 0.69}}}
     assert "scenarios.base.win_rate = 0.69" in path_preview(bt, 22, "run_backtest")
-    vr = {"base": {"tickers": ["ASELS"]}, "variants": [{"variant": "A", "win_rate": 0.6}]}
+    vr = {"spec": {"tickers": ["ASELS"]}, "variants": [{"variant": "A", "win_rate": 0.6}]}
     lines = path_preview(vr, 22, "run_backtest")
-    assert "variants[variant=A].win_rate = 0.6" in lines and not any(ln.startswith("base") for ln in lines)
-
-
-def test_a_bare_function_name_in_text_is_a_call():
-    assert parse_call({"calls": [], "content": "advance"}, ["advance", "conclude"]) == ("advance", {})
-    assert parse_call({"calls": [], "content": " `Advance`. "}, ["advance"]) == ("advance", {})
-    assert parse_call({"calls": [], "content": "I will advance now"}, ["advance"]) == (None, None)
-
-
-def test_python_style_calls_in_text():
-    from bist_harness.harness.agent import parse_calls
-    fns = [{"function": {"name": "commit_evidence", "parameters": {"properties": {"call_id": {}, "path": {},
-                                                                                     "label": {}}}}},
-           {"function": {"name": "advance", "parameters": {"properties": {"to": {}, "reason": {}}}}}]
-    text = ('commit_evidence("C7", "windows.20d.peers[ticker=MAVI].lag") commit_evidence("C9", '
-            '"conditions.ALL.success_rate_5d") advance("PREVIEW_STRATEGIES")')
-    assert parse_calls({"calls": [], "content": text}, fns) == [
-        ("commit_evidence", {"call_id": "C7", "path": "windows.20d.peers[ticker=MAVI].lag"}),
-        ("commit_evidence", {"call_id": "C9", "path": "conditions.ALL.success_rate_5d"}),
-        ("advance", {"to": "PREVIEW_STRATEGIES"})]
-    assert parse_calls({"calls": [], "content": 'advance(to="RUN_BACKTEST", reason="x")'}, fns) == \
-        [("advance", {"to": "RUN_BACKTEST", "reason": "x"})]
-    assert parse_calls({"calls": [], "content": "__import__('os').system('x')"}, fns) == []   # not offered
-    assert parse_calls({"calls": [], "content": "advance(open('x'))"}, fns) == []              # not a literal
+    assert "variants[variant=A].win_rate = 0.6" in lines and not any(ln.startswith("spec") for ln in lines)
 
 
 def test_constrained_call_schema_encodes_the_closed_sets(tmp_path):
     from bist_harness.harness import HarnessConfig
     from bist_harness.harness.agent import call_schema
-    from bist_harness.harness.states import ACTIONS
     s = AnalysisSession("q", db_path=tmp_path / "a.db")
     for _ in range(14):
         s.state = "GENERATE_EXPLANATION"
@@ -218,8 +193,9 @@ def test_evidence_schema_allows_only_existing_call_path_pairs(tmp_path):
     assert [p["properties"]["call_id"]["const"] for p in pairs] == ["C2"]             # quality check is not evidence
     paths = pairs[0]["properties"]["path"]["enum"]
     assert "windows.20d.most_lagging" in paths and "windows.20d.lag_vs_xu100" not in paths
-    r = s.step("commit_evidence", {"call_id": "C2", "path": "windows.20d.most_lagging", "label": "滞后"})
-    assert r["ok"] and s.evidence["E1"]["label"] == s.evidence["E1"]["meaning"]      # non-Latin label replaced
+    assert set(pairs[0]["properties"]) == {"call_id", "path"}                       # no model-written label
+    r = s.step("commit_evidence", {"call_id": "C2", "path": "windows.20d.most_lagging"})
+    assert r["ok"] and s.evidence["E1"]["meaning"].endswith("windows / 20d / most lagging")
 
 
 def test_transcript_keeps_exactly_what_the_model_received(monkeypatch):
@@ -292,7 +268,7 @@ def test_a_repeated_tool_is_no_longer_offered_in_that_state(tmp_path):
     """Observed: the same get_stock_history / get_index_history calls repeated 4 times in LOAD_MARKET_DATA."""
     s = AnalysisSession("q", db_path=tmp_path / "r.db")
     s.step("advance"); s.step("select_universe", {"tickers": ["MAVI"]}); s.step("advance")
-    assert s.state == "LOAD_MARKET_DATA" and "Optionally" in s.next_hint()
+    assert s.state == "LOAD_MARKET_DATA" and "call one" in s.next_hint()   # the generic hint of every state
     s.step("get_stock_history", {"ticker": "MAVI"})
     assert "Optionally" not in s.next_hint() and "get_stock_history" not in s.next_hint()   # no invitation to repeat
     assert s.step("get_stock_history", {"ticker": "MAVI"})["code"] == "REPEATED_STEP"
@@ -330,8 +306,9 @@ def test_going_back_to_a_state_that_gave_nothing_new_is_not_offered_again(tmp_pa
 
 def test_runner_moves_on_when_nothing_new_happens_whatever_the_loop(tmp_path):
     """A loop of individually valid steps (here: re-selecting the universe with other arguments) makes no
-    progress; the runner moves forward after NO_PROGRESS_TURNS turns and never records them for training."""
-    from bist_harness.harness.agent import NO_PROGRESS_TURNS
+    progress; the runner moves forward after cfg.no_progress_turns turns and never records them for training."""
+    from bist_harness.harness import HarnessConfig
+    NO_PROGRESS_TURNS = HarnessConfig().no_progress_turns
     loop = [("select_universe", {"tickers": [t]}) for t in ["MAVI", "BIMAS"] * 6]
     out = run_agent("q", Scripted([("advance", {}), ("select_universe", {"tickers": ["MAVI"]}),
                                    ("plan_analysis", {"states": ["RUN_SECTOR_RELATIVE_ANALYSIS"], "reason": "x"})]

@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 
@@ -28,8 +29,8 @@ def resolve(output: dict, path: str):
     """
     cur = output
     walked = []
-    for key, sel in _SEG.findall(path.strip()):
-        key, sel = key.strip(), sel.strip()
+    for raw_key, raw_sel in _SEG.findall(path.strip()):
+        key, sel = raw_key.strip(), raw_sel.strip()
         if not key and not sel:
             continue
         if key:
@@ -53,7 +54,7 @@ def _is_table(x) -> bool:
 def _select(cur, sel: str, where: str):
     rows = cur
     if _is_table(cur):
-        rows = [dict(zip(cur["columns"], r)) for r in cur["rows"]]
+        rows = [dict(zip(cur["columns"], r, strict=False)) for r in cur["rows"]]
     if not isinstance(rows, list):
         raise KeyError(f"'{where}' is not a list or table, cannot apply [{sel}]")
     if "=" not in sel:
@@ -168,10 +169,8 @@ def _readings(token: str) -> list[float]:
         thou = "," if dec == "." else "."
         s = t.replace(thou, "")
         if s.count(dec) <= 1:
-            try:
+            with contextlib.suppress(ValueError):
                 out.add(sign * float(s.replace(dec, ".")))
-            except ValueError:
-                pass
     return sorted(out)
 
 
@@ -204,7 +203,6 @@ def number_supported(token: str, allowed: list[float]) -> bool:
     return False
 
 
-_TICKER = re.compile(r"\b[A-ZÇĞİÖŞÜ]{4,6}\b")
 
 
 def check_entities(text: str, known: set[str], support_texts: list[str]) -> list[str]:
@@ -213,7 +211,8 @@ def check_entities(text: str, known: set[str], support_texts: list[str]) -> list
     A list of tickers passed to a call does NOT support a claim about one of them (otherwise 'SOKM lags',
     when the evidence is about MAVI, would pass)."""
     haystack = " ".join(support_texts).upper()
-    bad = [t for t in sorted(set(_TICKER.findall(text)) & known) if not re.search(rf"\b{t}\b", haystack)]
+    from .entities import ticker_like_words                     # the one definition of a stock code
+    bad = [t for t in sorted(set(ticker_like_words(text)) & known) if not re.search(rf"\b{t}\b", haystack)]
     if not bad:
         return []
     allowed = sorted(t for t in known if re.search(rf"\b{t}\b", haystack))
@@ -273,8 +272,8 @@ def describe(tool: str, args: dict, path: str) -> str:
     if isinstance(strat, dict):
         who.update({k: strat[k] for k in ("type", "sector", "tickers", "ticker", "event", "pattern") if k in strat})
     segs = []
-    for key, sel in _SEG.findall(path):
-        key, sel = key.strip(), sel.strip()
+    for raw_key, raw_sel in _SEG.findall(path):
+        key, sel = raw_key.strip(), raw_sel.strip()
         if key:
             segs.append(key.replace("_", " "))
         elif sel:

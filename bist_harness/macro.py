@@ -30,8 +30,8 @@ SOURCES = {
     "eurtry": "TCMB/EVDS TP.DK.EUR.A.YTL (indicative EUR buying rate)",
     "cpi_index": "TÜİK via EVDS TP.GENENDEKS.T1 (CPI 2003=100)",
     "policy_rate": "TCMB one-week repo rate (effective dates), tcmb.gov.tr",
-    "fed_upper": "Federal Reserve (FOMC) target range upper limit, FRED DFEDTARU",
-    "fed_lower": "Federal Reserve (FOMC) target range lower limit, FRED DFEDTARL",
+    "fed_upper": "Federal Reserve target range upper limit, FRED DFEDTARU",
+    "fed_lower": "Federal Reserve target range lower limit, FRED DFEDTARL",
 }
 
 

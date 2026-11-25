@@ -1,6 +1,5 @@
 """Orchestrator contradiction detection (doc section 20): every rule blocks when contradicted and allows when
 supported; a contradicting call cannot be hidden by not committing it; notes never block."""
-import pytest
 
 from bist_harness.harness import AnalysisSession
 from bist_harness.harness.contradictions import find_contradictions
@@ -87,7 +86,7 @@ def test_fundamental_rules_and_notes_never_block():
 def _session_with(tmp_path, calls, evidence_tools):
     s = AnalysisSession("q", db_path=tmp_path / "c.db")
     s.calls = calls
-    s.evidence = {f"E{i + 1}": {"tool": t, "call_id": "", "path": "", "value": 0, "args": {}, "label": "",
+    s.evidence = {f"E{i + 1}": {"tool": t, "call_id": "", "path": "", "value": 0, "args": {},
                                 "meaning": ""} for i, t in enumerate(evidence_tools)}
     s.gate = "PASS"
     return s
@@ -144,7 +143,7 @@ def test_committed_evidence_must_support_the_candidate(tmp_path):
                  "10d": {"n_complete": 20, "hit_rate_outperformed_peers": 0.6},
                  "20d": {"n_complete": 20, "hit_rate_outperformed_peers": 0.48}}}})}
     ev = lambda path, value: {"tool": "run_backtest", "call_id": "C2", "path": path, "value": value, "args": {},
-                              "label": "", "meaning": ""}
+                              "meaning": ""}
     s = _session_with(tmp_path, calls, ["rank_sector_relative_strength"])
     s.evidence["E2"] = ev("catchup_study.horizons.20d.hit_rate_outperformed_peers", 0.48)   # the observed mistake
     assert CU not in s.legal_actions()
@@ -161,7 +160,7 @@ def test_fundamental_support_must_be_the_latest_quarter(tmp_path):
         ["2026/Q1", "IMPROVING"], ["2026/Q2", "IMPROVING"]]}})}
     s = _session_with(tmp_path, calls, [])
     old = {"tool": "calculate_fundamental_change", "call_id": "C1", "path": "quarters[period=2026/Q1].label",
-           "value": "IMPROVING", "args": {}, "label": "", "meaning": ""}
+           "value": "IMPROVING", "args": {}, "meaning": ""}
     reaction = {**old, "path": "group_comparison.IMPROVING.abn_vs_xu100_5d.mean", "value": 0.01}
     s.evidence = {"E1": old, "E2": reaction, "E3": {**old, "tool": "run_backtest"}}
     assert FU not in s.legal_actions()                                       # an older quarter does not count
@@ -170,12 +169,12 @@ def test_fundamental_support_must_be_the_latest_quarter(tmp_path):
 
 
 def _ev(cid, tool, path, value):
-    return {"tool": tool, "call_id": cid, "path": path, "value": value, "args": {}, "label": "", "meaning": ""}
+    return {"tool": tool, "call_id": cid, "path": path, "value": value, "args": {}, "meaning": ""}
 
 
-def test_review_screen_shows_the_harness_meaning_next_to_the_model_label(tmp_path):
-    """Observed: E5 = 13 (completed events) labelled by the model as 'failed cases'. The harness checks numbers,
-    not meanings, so the reviewer must see what each committed value actually is."""
+def test_review_screen_shows_the_harness_meaning_of_each_value(tmp_path):
+    """Observed: E5 = 13 (completed events) labelled by the model as 'failed cases'. Model labels are gone; the
+    reviewer sees what each committed value is, built by the harness from the call and the path."""
     from bist_harness.harness.review import render
     from bist_harness.harness.store import load_bundle
     s = AnalysisSession("Perakende?", db_path=tmp_path / "v.db")
@@ -184,12 +183,11 @@ def test_review_screen_shows_the_harness_meaning_next_to_the_model_label(tmp_pat
     s.step("advance", {"to": "RUN_SECTOR_RELATIVE_ANALYSIS", "reason": "x"})
     r = s.step("rank_sector_relative_strength", {"sector": "Perakende", "windows": [20]})
     s.step("advance", {"to": "BUILD_EVIDENCE", "reason": "x"})
-    s.step("commit_evidence", {"call_id": r["call_id"], "path": "windows.20d.sector_median_return",
-                               "label": "number of failed cases"})
+    s.step("commit_evidence", {"call_id": r["call_id"], "path": "windows.20d.sector_median_return"})
     s.conclusion = {"action": "WATCH", "explanation": "x"}
     text = render(s.final_output())          # the same renderer serves the live session and the review CLI
-    assert "harness meaning : rank_sector_relative_strength(sector=Perakende): windows / 20d / sector median " \
-           "return" in text and "model's label   : number of failed cases" in text
+    assert "meaning: rank_sector_relative_strength(sector=Perakende): windows / 20d / sector median " \
+           "return" in text
     stored = load_bundle(s.id, tmp_path / "v.db")["committed_evidence"][0]
     assert stored["meaning"] == s.evidence["E1"]["meaning"]                    # rebuilt from the decision log
 

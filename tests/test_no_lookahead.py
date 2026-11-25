@@ -1,7 +1,6 @@
 """Look-ahead tests: values at date t must not change when future bars are removed."""
 import numpy as np
 import pandas as pd
-import pytest
 
 from bist_harness import indicators as ind
 from bist_harness.events import detect_events

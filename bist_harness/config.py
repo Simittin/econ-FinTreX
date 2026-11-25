@@ -5,6 +5,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = ROOT / "data"
 RAW_DIR = DATA_DIR / "raw"
 CONFIG_DIR = ROOT / "config"
+GLOSSARY_PATH = CONFIG_DIR / "glossary.csv"   # terms of the project (sources, indices, currencies)
 
 # Point-in-time rules (fixed by the course test protocol).
 ANALYSIS_START = "2024-01-01"   # events, statistics and backtests start here
@@ -12,7 +13,6 @@ AS_OF = "2026-09-10"            # analysis date: nothing published after this ma
 WARMUP_START = "2023-01-01"     # extra history used ONLY to warm up indicators
 
 INDEX_SYMBOL = "XU100.IS"
-INDEX_NAME = "BIST 100"       # the benchmark as people write it (XU100 = BIST 100)
 
 # Transaction cost scenarios, per side (buy or sell), as fractions.
 COST_SCENARIOS = {

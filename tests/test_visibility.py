@@ -3,7 +3,7 @@
 Observed before: scenarios.base (the backtest result after costs) was hidden by a noise filter, and the latest
 disclosed quarter was cut by the line limit; the model could not commit what it never saw. Instead of fixing
 such cases one by one, this test runs every tool on real inputs, flattens the RAW output (no filter, no limit)
-and requires: for every result field of the tool (agent.RESULT_FIELDS) that exists in the raw output, at least
+and requires: for every result field of the tool (tools.RESULT_FIELDS) that exists in the raw output, at least
 one path of that field is offered to the model (path_preview with the real line limit).
 """
 import re
@@ -11,7 +11,8 @@ import re
 import pytest
 
 from bist_harness import tools
-from bist_harness.harness.agent import PATH_LINES, RESULT_FIELDS, path_preview
+from bist_harness.harness.agent import path_preview
+from bist_harness.tools import PREVIEW_LINES, RESULT_FIELDS
 
 CALLS = [
     ("run_backtest", {"strategy": {"type": "technical_event", "tickers": ["ASELS"], "event": "BB_LOWER_TOUCH"}}),
@@ -54,7 +55,7 @@ def test_every_result_field_of_a_tool_is_offered(tool, args):
     out = tools.REGISTRY[tool](**args)
     assert "error" not in out, out.get("error")
     raw = list(raw_paths(out))
-    offered = [ln.split(" = ", 1)[0] for ln in path_preview(out, PATH_LINES.get(tool, 6), tool)]
+    offered = [ln.split(" = ", 1)[0] for ln in path_preview(out, PREVIEW_LINES.get(tool, 6), tool)]
     missing = []
     for pat in map(re.compile, RESULT_FIELDS.get(tool, [])):
         if any(pat.search(r) for r in raw) and not any(pat.search(o) for o in offered):

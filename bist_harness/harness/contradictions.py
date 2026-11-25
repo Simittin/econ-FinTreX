@@ -37,7 +37,7 @@ def _strategy_type(c: dict) -> str | None:
 
 def _table_rows(t) -> list[dict]:
     if isinstance(t, dict) and set(t) == {"columns", "rows"}:
-        return [dict(zip(t["columns"], r)) for r in t["rows"]]
+        return [dict(zip(t["columns"], r, strict=False)) for r in t["rows"]]
     return t if isinstance(t, list) else []
 
 
@@ -61,9 +61,8 @@ def _catch_up(calls: dict) -> list[dict]:
         weak = []
         for c in tests:
             o = c["output"]
-            h = f"{o.get('hold_days', 10)}d"
-            hz = (o.get("catchup_study") or {}).get("horizons", {})
-            st = hz.get(h) or hz.get("10d") or {}
+            h = f"{o.get('hold_days')}d"
+            st = ((o.get("catchup_study") or {}).get("horizons") or {}).get(h) or {}   # the backtested holding period
             n, hit = st.get("n_complete") or 0, st.get("hit_rate_outperformed_peers")
             if n < MIN_COUNT or hit is None or hit <= COIN_FLIP:
                 weak.append(f"{c['call_id']}: {h} hit rate {hit} over {n} laggard events")
@@ -203,6 +202,16 @@ SUPPORT_NEEDED = {
 PERFORMANCE_LEAVES = ("cumulative_return", "win_rate", "sharpe", "max_drawdown", "avg_trade_net_return",
                       "excess_vs_policy_rate", "real_return", "vs_xu100", "vs_policy_rate")
 BENCHMARK_FIELDS = ("benchmark_difference_vs_xu100_base_cost", "difference_vs_policy_rate_base_cost")
+
+
+def is_backtest_result(path: str) -> bool:
+    """A committed backtest value that is a RESULT (performance after costs, benchmark difference, a variant's
+    result, or the catch-up study), not a count or a setting."""
+    return _is_performance_path(path) or path.startswith("catchup_study.horizons.")
+
+
+BACKTEST_RESULT_TEXT = (f"scenarios.base.<{' | '.join(PERFORMANCE_LEAVES[:5])}>, a variant's result, "
+                        f"{' or '.join(BENCHMARK_FIELDS)}, or catchup_study.horizons.<h>.<hit rate ...>")
 
 
 def _is_performance_path(p: str) -> bool:

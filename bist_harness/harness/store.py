@@ -13,7 +13,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from .. import config
-from .states import DEFAULT_DB
+from .states import DEFAULT_DB, SESSION_TOOLS
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
@@ -36,7 +36,6 @@ CREATE TABLE IF NOT EXISTS conclusion_attempts (
 """
 
 
-SESSION_TOOLS = {"build_evidence_bundle"}
 
 
 def now() -> str:
@@ -52,9 +51,9 @@ def code_version() -> str:
     root = config.ROOT
     try:
         rev = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=root, capture_output=True, text=True,
-                             timeout=5).stdout.strip()
+                             timeout=5, check=False).stdout.strip()
         dirty = subprocess.run(["git", "status", "--porcelain", "--", "bist_harness", "config"], cwd=root,
-                               capture_output=True, text=True, timeout=5).stdout.strip()
+                               capture_output=True, text=True, timeout=5, check=False).stdout.strip()
         return f"{rev}{'+dirty' if dirty else ''}" or "unknown"
     except (OSError, subprocess.SubprocessError):
         return "unknown"
@@ -110,7 +109,7 @@ class Store:
     def log_evidence(self, sid: str, item: dict):
         self.db.execute("INSERT INTO evidence VALUES (?,?,?,?,?,?,?)",
                         (sid, item["eid"], item["call_id"], item["tool"], item["path"], dumps(item["value"]),
-                         item.get("label", "")))
+                         item.get("meaning", "")))          # the 'label' column holds the harness meaning
         self.db.commit()
 
     def log_attempt(self, sid: str, attempt: int, action, explanation, accepted: bool, problems: list):
@@ -181,9 +180,10 @@ def load_bundle(analysis_id: str, db_path: str | Path | None = None) -> dict:
         args = {c["call_id"]: json.loads(c["args"]) if c["args"] else {} for c in calls}
         return {"analysis_id": analysis_id, "question": s["question"], "state": s["state"],
                 "observed_context": observed_summary(calls),
-                # meaning: rebuilt by the harness from the call and the path (never the model's own label)
+                # meaning: rebuilt by the harness from the call and the path, also for older logs whose
+                # 'label' column may hold a model-written label
                 "committed_evidence": [{"eid": e["eid"], "call_id": e["call_id"], "tool": e["tool"],
-                                        "path": e["path"], "value": json.loads(e["value"]), "label": e["label"],
+                                        "path": e["path"], "value": json.loads(e["value"]),
                                         "meaning": describe(e["tool"], args.get(e["call_id"], {}), e["path"])}
                                        for e in ev],
                 "action": s["action"], "gate": s["gate"], "human_review": s["review_decision"]}

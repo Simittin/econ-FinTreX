@@ -390,8 +390,16 @@ def run_backtest(strategy: dict, start: str | None = None, end: str | None = Non
         res["trades_sample"] = (done[["ticker", "signal_date", "entry_date", "exit_date", "gross_return"]].tail(10)
                                 if len(done) else [])
         if strategy.get("type") == "sector_catchup":
-            study = laggard_catchup_study(strategy.get("sector"), strategy.get("tickers"), strategy.get("window", 20),
-                                          strategy.get("lag_threshold", -0.05), start=s, end=e)
+            # the study measures exactly the rule that was backtested: same settings (defaults from the strategy
+            # definition), and the holding period is one of its horizons. Before, it always used the defaults:
+            # a backtest without the strong-sector condition was judged by a study with it, and a 15-day hold by
+            # the 10-day result.
+            from .strategies import STRATEGY_TYPES
+            spec = {**STRATEGY_TYPES["sector_catchup"]["optional"], **strategy}
+            study = laggard_catchup_study(spec.get("sector"), spec.get("tickers"), spec["window"],
+                                          spec["lag_threshold"], forward=tuple(sorted({5, 10, 20, int(spec["hold"])})),
+                                          start=s, end=e, require_strong_sector=spec["require_strong_sector"],
+                                          only_worst=spec["only_worst"], episode_gap=spec["episode_gap"])
             study.pop("events")
             res["catchup_study"] = study
         return res
@@ -488,6 +496,63 @@ OPEN_PARAMS = {
     "analysis_id": "an id created by the harness",
     "topic": "news topics: closed once the news layer (KAP) is connected",
     "source_id": "speech sources: closed once the speech layer is connected",
+}
+
+
+# ----------------------------------------------------------------------------- what each output means
+# Declared next to the tools: which fields of a tool's output are its RESULTS (offered first to the model as
+# evidence), how many preview lines it gets, and which keys are settings or echoes rather than results.
+# A new analysis tool must declare its result fields here; tests/test_visibility.py checks on real outputs
+# that every declared result field present in an output is offered to the model.
+# Lines of PATHS per tool (answering tools first) and keys that are never useful evidence. The whole PATHS block
+# is also capped: a small model with an 8k context loses the function-call format when the prompt overflows
+# (observed with qwen2.5:7b at ~6.6k tokens of PATHS).
+PREVIEW_LINES = {"run_backtest": 22, "rank_sector_relative_strength": 12, "detect_reversal_events": 20,
+              "test_weekday_pattern": 18, "calculate_fundamental_change": 22, "get_fundamental_metrics": 18,
+              "calculate_indicators": 10, "get_macro_context": 8, "find_support_resistance": 8,
+              "get_stock_history": 4, "get_index_history": 4}
+NOISE_KEYS = {"money", "execution", "spec", "trades_sample", "members", "sources", "config", "weekday_table",
+              "incomplete_dates", "episode_dates", "counting_rule", "success_rule", "rule", "notes", "change_rule",
+              "causality_note", "units", "source", "interpretation_rule", "multiple_testing_note", "last_bars",
+              "cost_assumptions_per_side", "improvement_rule", "growth_basis_note", "peers_list"}
+# Envelope keys of every tool output (tools._wrap), not results.
+ENVELOPE_KEYS = {"tool", "inputs", "as_of", "warnings"}
+
+# The fields that carry each tool's RESULT, shown first in PATHS (tool-level knowledge, not tied to a question).
+# Without this, shallow but secondary fields crowd out the answer (observed: the catch-up hit rate of a
+# sector_catchup backtest was never shown, the model committed the XU100 difference instead).
+RESULT_FIELDS = {
+    "run_backtest": [r"^catchup_study\.horizons\.\w+\.(hit_rate_outperformed_peers|gap_closed_rate|n_complete|"
+                     r"false_positive_rate|mean_relative_return)$", r"^variants\[.*\]\.(n_trades|cumulative_return|win_rate|vs_xu100)$", r"^best_with_enough_trades",
+                     r"^n_trades$", r"^scenarios\.base\.(cumulative_return|win_rate|sharpe|max_drawdown|"
+                     r"excess_vs_policy_rate|real_return)$", r"^benchmark_difference_vs_xu100_base_cost$",
+                     r"^difference_vs_policy_rate_base_cost$", r"^walk_forward\.folds_beating"],
+    "rank_sector_relative_strength": [r"most_lagging$", r"sector_median_return$", r"sector_strong$",
+                                      r"\.(lag_vs_sector_median|is_laggard|return)$", r"xu100_return$"],
+    # doc sections 8 and 13: event count, bounce/failure count, reversal strength over 1/3/5/10 days, single vs
+    # combined conditions, events whose forward window is not complete yet
+    "detect_reversal_events": [r"^n_episodes$", r"^n_event_days$", r"^conditions\.ALL\.(success_rate_5d|success_5d|"
+                               r"failure_5d|n_complete|n_incomplete|mean_strength_5d)$", r"^expected_direction$",
+                               r"^conditions\.[^.]+\.(success_rate_5d|n_complete)$",
+                               r"^conditions\.ALL\.horizons\.\w+\.mean_reversal_strength$"],
+    "test_weekday_pattern": [r"^verdict$", r"^periods\.\w+\.(p_outcome_given_condition|p_outcome_unconditional|"
+                             r"binomial_p_value|n_condition|cond_mean_hold_return)$", r"net_mean_after_costs\.base$",
+                             r"^periods\.\w+\.by_regime\.(stable_across_regimes|\w+\.(edge|p_outcome_given_condition|"
+                             r"n_condition))$"],
+    "calculate_fundamental_change": [r"^company_type$", r"^counts\.", r"^quarters\[.*\]\.label$",
+                                     r"^group_comparison\.(IMPROVING|NOT_IMPROVING)\.abn_vs_xu100_(5|20)d\.mean$",
+                                     r"^fundamental_x_technical\.[^.]+\.abn_vs_xu100_5d\.mean$",
+                                     r"^quarters\[.*\]\.technical_state$", r"^quarters\[.*\]\.abn_vs_(xu100|peers)_(1|5|20)d$",
+                                     r"^group_comparison\.\w+\.abn_vs_(xu100|peers)_(5|20)d\.mean$",
+                                     r"^fundamental_x_technical\.[^.]+\.abn_vs_xu100_20d\.mean$", r"^changes\["],
+    "get_fundamental_metrics": [r"^company_type$", r"^quarters\["],
+    "calculate_indicators": [r"^states\.", r"^price_vs\.", r"^values\.(rsi|close|kama|supertrend|bb_lower|bb_upper)$"],
+    "get_macro_context": [r"change_pct$", r"latest_yoy_inflation$", r"policy_rate\.at_period_end$",
+                          r"fed_target_range\.at_period_end", r"real_policy_rate",
+                          r"fx_stock_relationship\.(same_period|next_period)\.(correlation|p_value)$"],
+    "find_support_resistance": [r"^levels\[\d\]\.(level|type|touch_count|strength|distance_pct)$", r"^last_close$"],
+    "get_stock_history": [r"^period_return$", r"^last_close$", r"^(first|last)_date$"],
+    "get_index_history": [r"^period_return$", r"^last_close$"],
 }
 
 

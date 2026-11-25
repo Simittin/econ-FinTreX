@@ -1,0 +1,17 @@
+term,kind,meaning
+BIST,market,Borsa Istanbul
+BIST 100,index,Borsa Istanbul 100 index (Yahoo symbol XU100.IS); the benchmark of the study
+XU100,index,BIST 100 index code
+KAP,source,Kamuyu Aydinlatma Platformu: official disclosures and financial statements (publication time used)
+TCMB,source,Central Bank of the Republic of Turkiye: FX rates and the one-week repo (policy) rate
+EVDS,source,TCMB electronic data delivery system (FX and CPI series)
+TÜİK,source,Turkish Statistical Institute: consumer price index (CPI)
+FRED,source,Federal Reserve Economic Data: Fed target range series
+FOMC,source,Federal Open Market Committee: sets the Fed target range
+Fed,source,US Federal Reserve
+Yahoo,source,Yahoo Finance: daily OHLCV prices (frozen snapshot)
+Fintables,source,Fundamental data reference named in the project document
+TL,currency,Turkish lira
+TRY,currency,Turkish lira (ISO code)
+USD,currency,US dollar
+EUR,currency,Euro

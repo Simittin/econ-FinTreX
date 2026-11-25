@@ -8,11 +8,14 @@ reads dates from the question (evidence.future_mentions); this module does the s
 A stock code is written as a BIST ticker: 4-5 ASCII capital letters (THYAO, SASA, ASTOR), optionally followed
 by a Turkish suffix after an apostrophe (THYAO'yu). Such a word is
 * a study-universe stock      -> it must be analysed (select_universe keeps it in the focus);
-* a term the system itself uses (data sources such as TCMB/EVDS/TÜİK, indicator, event, condition, metric,
-  sector, state and action names, the benchmark index)  -> not a stock;
+* a term of the project (config/glossary.csv: data sources such as TCMB/EVDS/TÜİK, the benchmark index,
+  currencies) or a name the code itself uses (indicator, event, condition, metric, sector, state and action
+  names)  -> not a stock;
 * anything else               -> a stock outside the study universe -> ANALYSIS_UNSAFE (safe failure).
-The vocabulary is read from the code's own constants, so a new indicator or data source is covered without
-editing a list here. Limitation: a code written in lower case ('astor') is not recognised.
+The vocabulary is read from the project glossary and the code's own constants, so a new indicator is covered
+without editing anything here, and a new data source by documenting it in the glossary.
+Limitation: a code written in lower case ('astor') is not recognised.
+This is the ONE definition of a stock code; the explanation check (evidence.check_entities) uses it too.
 """
 from __future__ import annotations
 
@@ -40,15 +43,16 @@ def _tokens(*texts) -> set[str]:
 
 @lru_cache(maxsize=1)
 def known_terms() -> frozenset[str]:
-    """Upper-case words the system itself uses that are not stocks (built from the code's constants)."""
-    from .. import macro
+    """Upper-case words of the project that are not stocks: the glossary and the code's constants."""
+    import pandas as pd
     from ..events import DEFAULT_CONDITIONS, EVENT_FAMILIES
     from ..fundamentals import DEFAULT_CHANGE_METRICS, LEVEL_METRICS
     from ..indicators import DEFAULT_CONFIG
     from ..sector import _group_aliases
     from .states import ACTIONS, STATES
     names, _ = _group_aliases()
-    words = _tokens(config.INDEX_SYMBOL, config.INDEX_NAME, *macro.SOURCES, *macro.SOURCES.values(),
+    glossary = pd.read_csv(config.GLOSSARY_PATH)["term"].tolist() if config.GLOSSARY_PATH.exists() else []
+    words = _tokens(config.INDEX_SYMBOL, *glossary,
                     *DEFAULT_CONFIG, *EVENT_FAMILIES, *DEFAULT_CONDITIONS, *LEVEL_METRICS, *DEFAULT_CHANGE_METRICS,
                     *names, *ACTIONS, *STATES)
     return frozenset(words)

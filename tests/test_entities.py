@@ -16,11 +16,10 @@ def test_ticker_like_words_and_turkish_suffixes():
 def test_terms_of_the_system_are_not_stocks():
     q = "TCMB ve FOMC kararlarından sonra BIST 100, EVDS ve TÜİK verisiyle KAMA, MACD ve HOLD durumu"
     assert question_entities(q, UNI) == {"in_universe": [], "unknown": []}
-    from bist_harness import macro
     from bist_harness.indicators import DEFAULT_CONFIG
     # the vocabulary comes from the code's constants: a new indicator or data source is covered automatically
     assert {k.upper() for k in DEFAULT_CONFIG if k.isalpha()} <= known_terms()
-    assert {"TCMB", "EVDS", "FRED", "TUIK"} <= known_terms() and "TCMB" in " ".join(macro.SOURCES.values())
+    assert {"TCMB", "EVDS", "FRED", "TUIK", "FOMC", "BIST", "KAP"} <= known_terms()      # from config/glossary.csv
 
 
 def test_unknown_stock_in_the_question_makes_the_analysis_unsafe(tmp_path):

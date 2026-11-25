@@ -36,6 +36,13 @@ STATE_TOOLS = {
     "LOG_AND_CLOSE": [],
 }
 
+# Tools that report on the session itself rather than analysing market data (replay skips them too).
+SESSION_TOOLS = {"build_evidence_bundle"}
+# Tools whose outputs are not evidence for a conclusion: the session report and the data quality check.
+NOT_EVIDENCE_TOOLS = SESSION_TOOLS | {"check_data_quality"}
+# The tool a mandatory state exists for: its exit condition and its guidance both come from here.
+REQUIRED_TOOL = {"CHECK_DATA_QUALITY": "check_data_quality", "RUN_BACKTEST": "run_backtest"}
+
 # Harness actions (not MCP tools) and where they are allowed. `advance` is allowed everywhere.
 # commit_evidence is also allowed in RUN_BACKTEST: backtest results are evidence too (doc section 25, E7),
 # and they only exist after BUILD_EVIDENCE in the document's state order.
@@ -107,6 +114,19 @@ class HarnessConfig:
     max_conclusion_attempts: int = 3
     max_evidence_chars: int = 600
     max_evidence_items: int = 6      # a conclusion rests on a few committed values (observed: 21 commits, ~20 turns)
+    max_focus_tickers: int = 30      # the study universe has 30 core stocks
+    # Runner (agent.run_agent): when the runner moves on by itself; none of these relaxes a harness rule.
+    calls_per_state: int = 3         # successful tool calls in a state before moving on (grows with tickers)
+    stuck_patience: int = 4          # consecutive invalid steps in a state whose requirements are met
+    no_progress_turns: int = 6       # turns without a new result, evidence, state or conclusion attempt
+    # Model interface: length of free text and of the evidence path listing in the prompt.
+    reason_chars: int = 200
+    explanation_chars: int = 1500
+    paths_char_budget: int = 7500    # observed: ~6.6k tokens of PATHS overflowed the 8k context
+
+    @property
+    def text_limits(self) -> dict[str, int]:
+        return {"reason": self.reason_chars, "explanation": self.explanation_chars}
 
     @classmethod
     def preset(cls, name: str) -> "HarnessConfig":

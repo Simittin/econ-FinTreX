@@ -16,7 +16,7 @@ from bist_harness.harness import AnalysisSession
 from bist_harness.harness.agent import ACTION_DOCS, offered_functions
 
 HARNESS_ENUMS = {"to", "action", "states", "call_id", "path"}        # filled from the session (agent.py)
-FREE_TEXT = {"explanation", "label", "reason"}                        # length-limited text (TEXT_LIMITS)
+FREE_TEXT = {"explanation", "reason"}                                 # length-limited (HarnessConfig.text_limits)
 TICKERS = ["AKBNK", "EREGL"]                                          # a bank and an industrial company
 
 

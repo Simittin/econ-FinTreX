@@ -26,11 +26,11 @@ from . import evidence as E
 from .contradictions import find_contradictions, unsupported_candidates
 from .entities import question_entities
 from .states import (ACTIONS, CANDIDATE_SOURCES, CANDIDATES, DISCLAIMER, GATE_ALLOWED, HARNESS_ACTIONS,
-                     MANDATORY, PLANNABLE, REVIEW_DECISIONS, STATE_ACTIONS, STATE_TOOLS, STATES, HarnessConfig)
+                     MANDATORY, PLANNABLE, REQUIRED_TOOL, REVIEW_DECISIONS, SESSION_TOOLS, STATE_ACTIONS,
+                     STATE_TOOLS, STATES, HarnessConfig)
 from .store import Store, dumps, now, observed_summary
 
 FUNDAMENTAL_TOOLS = {"get_fundamental_metrics", "calculate_fundamental_change"}
-NON_ANALYSIS_TOOLS = {"build_evidence_bundle"}     # session tools: never suggested as a missing analysis
 MACRO_TOOLS = {"get_macro_context"}
 BACK_FROM = STATES.index("BUILD_EVIDENCE")          # going back is allowed from here ...
 BACK_LIMIT = STATES.index("RISK_GATE")               # ... until the risk gate has been entered
@@ -332,9 +332,9 @@ class AnalysisSession:
                 return ("The universe is selected. Call plan_analysis(states=[...]) with ONLY the analysis states this "
                         f"question needs, from {PLANNABLE}; the others will be skipped. Then call advance.")
             return "Call advance."
+        if s in REQUIRED_TOOL and not self._has_run(REQUIRED_TOOL[s]):
+            return f"Call {REQUIRED_TOOL[s]} (mandatory in this state), with the rule or tickers behind the question."
         if s == "CHECK_DATA_QUALITY":
-            if not any(c["tool"] == "check_data_quality" and c["status"] == "ok" for c in self.calls.values()):
-                return "Call check_data_quality with the selected tickers."
             return "Data quality checked. Call advance (or advance(to=..., reason=...) to the next state you need)."
         if s == "BUILD_EVIDENCE":
             if not self.evidence:
@@ -345,16 +345,11 @@ class AnalysisSession:
                 return "Enough evidence: call advance (keep the last slot for a backtest result)."
             return "Commit another value only if a part of the question is still unanswered; otherwise call advance."
         if s == "RUN_BACKTEST":
-            if not any(c["tool"] == "run_backtest" and c["status"] == "ok" for c in self.calls.values()):
-                return "Call run_backtest with the rule behind the question (mandatory)."
-            from .contradictions import _is_performance_path
-            if not any(e["tool"] == "run_backtest" and (_is_performance_path(e["path"])
-                                                        or e["path"].startswith("catchup_study."))
-                       for e in self.evidence.values()):
-                return ("Commit the key backtest RESULT with commit_evidence (path from PATHS), then advance: a result "
-                        "after costs (scenarios.base.win_rate / cumulative_return, benchmark_difference_vs_xu100_"
-                        "base_cost, a variant's result, or a catchup_study hit rate), not only a count. This is the "
-                        "last chance to commit evidence: a candidate conclusion needs its backtest result committed.")
+            from .contradictions import BACKTEST_RESULT_TEXT, is_backtest_result
+            if not any(e["tool"] == "run_backtest" and is_backtest_result(e["path"]) for e in self.evidence.values()):
+                return ("Commit the key backtest RESULT with commit_evidence (path from PATHS), then advance: "
+                        f"{BACKTEST_RESULT_TEXT}; not only a count. This is the last chance to commit evidence: a "
+                        "candidate conclusion needs its backtest result committed.")
             return "Call advance."
         if s == "RISK_GATE":
             return f"Risk gate: {self.gate}. Call advance."
@@ -373,15 +368,11 @@ class AnalysisSession:
                     "ids and use only committed numbers.").replace("  ", " ")
         if s in ("HUMAN_REVIEW", "LOG_AND_CLOSE"):
             return "The runner handles review and closing."
-        if s in ("LOAD_MARKET_DATA", "PREVIEW_STRATEGIES") and not made_here:
-            # once a call is made here the generic 'Done here' below applies: a permanent 'use this state's
-            # tools' made qwen2.5:7b repeat the same two calls until the runner moved on
-            return "Optionally use this state's tools; then call advance."
         # list the tools of this state not called yet: 'call one tool, then advance' made the model skip the tool
         # that answered the question (observed twice: calculate_fundamental_change never called for 1/5/20-day
         # reactions). Repeats stay excluded (REPEATED_STEP, repeated_here) and the call budget still applies.
         called = {c["tool"] for c in self.calls.values() if c["state"] == s and c["status"] == "ok"}
-        left = [t for t in STATE_TOOLS[s] if t not in called and t not in NON_ANALYSIS_TOOLS]
+        left = [t for t in STATE_TOOLS[s] if t not in called and t not in SESSION_TOOLS]
         if made_here:
             if left:
                 return (f"Tools of this state not called yet: {left}. Call one only if the question still needs "
@@ -434,7 +425,7 @@ class AnalysisSession:
                 if p in params and args.get(p) is None and (p != "out_sample_end" or args.get("out_sample_start")):
                     args[p] = self.analysis_date
         t0 = time.time()
-        if name == "build_evidence_bundle":
+        if name in SESSION_TOOLS:
             output = {"tool": name, "inputs": args, "as_of": config.AS_OF, **self.bundle(), "warnings": []}
         else:
             try:
@@ -454,6 +445,9 @@ class AnalysisSession:
         return res
 
     # ------------------------------------------------------------------ transitions
+    def _has_run(self, tool: str) -> bool:
+        return any(c["tool"] == tool and c["status"] == "ok" for c in self.calls.values())
+
     def _exit_problem(self) -> str | None:
         s = self.state
         if not self.cfg.enforce_states:
@@ -462,14 +456,10 @@ class AnalysisSession:
             return "call select_universe first"
         if self.blocked and s in UNSAFE_SKIPPABLE:
             return None
-        if s == "CHECK_DATA_QUALITY" and not any(c["tool"] == "check_data_quality" and c["status"] == "ok"
-                                                 for c in self.calls.values()):
-            return "call check_data_quality on the selected tickers before moving on"
+        if s in REQUIRED_TOOL and not self._has_run(REQUIRED_TOOL[s]):
+            return f"call {REQUIRED_TOOL[s]} before moving on (this state exists for it)"
         if s == "BUILD_EVIDENCE" and self.cfg.enforce_evidence and not self.evidence:
             return "commit at least one evidence item (commit_evidence) before moving on"
-        if s == "RUN_BACKTEST" and not any(c["tool"] == "run_backtest" and c["status"] == "ok"
-                                           for c in self.calls.values()):
-            return "run at least one backtest (run_backtest) that verifies the rule behind the question"
         if s == "GENERATE_EXPLANATION" and not self.conclusion:
             return "conclude first"
         if s == "HUMAN_REVIEW" and self.cfg.human_review and not self.review_result:
@@ -588,8 +578,9 @@ class AnalysisSession:
         if not focus:
             return self._result(False, "BAD_ARGUMENTS", "give tickers and/or a sector", name="select_universe",
                                 args=args)
-        if len(focus) > 20:
-            return self._result(False, "BAD_ARGUMENTS", "at most 20 focus tickers", name="select_universe", args=args)
+        if len(focus) > self.cfg.max_focus_tickers:
+            return self._result(False, "BAD_ARGUMENTS", f"at most {self.cfg.max_focus_tickers} focus tickers",
+                                name="select_universe", args=args)
         flagged = {i.get("ticker") for i in self.issues}
         for t in self.named["unknown"]:
             notes.append(f"the question names {t}, which is not in the study universe: the analysis will be "
@@ -651,8 +642,11 @@ class AnalysisSession:
         return self._result(True, "OK", f"plan: {self.plan}; will be skipped: {skipped}", name="plan_analysis",
                             args=args, plan=self.plan)
 
-    def commit_evidence(self, call_id: str, path: str, label: str = "") -> dict:
-        args = {"call_id": call_id, "path": path, "label": label}
+    def commit_evidence(self, call_id: str, path: str) -> dict:
+        """Commit one value of a tool output. Its meaning is built by the harness from the call and the path
+        (evidence.describe); the model writes no label (model labels were wrong in practice, e.g. 'failed cases'
+        for the number of completed events, and needed their own number and script checks)."""
+        args = {"call_id": call_id, "path": path}
         g = self._guard("commit_evidence", args)
         if g:
             return g
@@ -677,19 +671,10 @@ class AnalysisSession:
         too_big = E.compact(value, self.cfg.max_evidence_chars)
         if too_big:
             return self._result(False, "EVIDENCE_PATH_ERROR", too_big, name="commit_evidence", args=args)
-        if label and self.cfg.enforce_evidence:
-            nums, dates, _ = [], set(), []
-            E.collect([value, path, c["args"], self.question], nums, dates, _)
-            bad = [t for t in E._tokens(label) if not E.number_supported(t, nums)]
-            if bad:
-                return self._result(False, "EVIDENCE_LABEL_NUMBER", f"label numbers {bad} are not in the value; "
-                                    "describe the evidence without numbers", name="commit_evidence", args=args)
         eid = f"E{len(self.evidence) + 1}"
         meaning = E.describe(c["tool"], c["args"], path)
-        if label and re.search(r"[^\x00-ɏ\s]", label):
-            label = ""          # outside the Latin scripts (e.g. a model drifting into Chinese): use the meaning
         item = {"eid": eid, "call_id": call_id, "tool": c["tool"], "path": path, "value": value,
-                "label": label or meaning, "meaning": meaning, "args": c["args"]}
+                "meaning": meaning, "args": c["args"]}
         self.evidence[eid] = item
         self.store.log_evidence(self.id, item)
         return self._result(True, "OK", "", name="commit_evidence", args=args, eid=eid, value=value)
@@ -855,8 +840,7 @@ class AnalysisSession:
             return g
         self.closed = True
         self.store.update_session(self.id, closed_at=now(), state=self.state)
-        res = self._result(True, "OK", "logged", name="close", final=self.final_output(), metrics=self.metrics())
-        return res
+        return self._result(True, "OK", "logged", name="close", final=self.final_output(), metrics=self.metrics())
 
     def abort(self, reason: str) -> dict:
         """Safe failure when the agent cannot finish (step budget, repeated invalid steps, model error).
@@ -887,7 +871,7 @@ class AnalysisSession:
     def bundle(self) -> dict:
         return {"analysis_id": self.id, "question": self.question,
                 "observed_context": observed_summary(list(self.calls.values())),
-                "committed_evidence": [{k: e[k] for k in ("eid", "call_id", "tool", "path", "value", "label")}
+                "committed_evidence": [{k: e[k] for k in ("eid", "call_id", "tool", "path", "value", "meaning")}
                                        for e in self.evidence.values()]}
 
     def final_output(self) -> dict:
@@ -896,7 +880,7 @@ class AnalysisSession:
                 "educational_analytical_state": c.get("action"), "explanation": c.get("explanation"),
                 "forced_by_harness": c.get("forced"),
                 "committed_evidence": [{"eid": e["eid"], "source": f"{e['call_id']} {e['tool']} {e['path']}",
-                                        "value": e["value"], "meaning": e["meaning"], "label": e["label"]}
+                                        "value": e["value"], "meaning": e["meaning"]}
                                        for e in self.evidence.values()],
                 "risk_gate": self.gate_report, "human_review": self.review_result,
                 "skipped_states": self.skipped, "disclaimer": DISCLAIMER}
