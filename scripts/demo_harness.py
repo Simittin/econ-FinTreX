@@ -23,11 +23,11 @@ QUESTION = ("Perakende sektöründe 10.09.2026 itibarıyla son 20 işlem günün
             "var mı? Böyle hisseler tarihsel olarak sonraki 10 günde emsallerini geçmiş mi?")
 
 
-def main() -> int:
+def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--db", default=None)
     ap.add_argument("--auto-review", action="store_true")
-    a = ap.parse_args()
+    a = ap.parse_args(argv)
     s = AnalysisSession(QUESTION, db_path=a.db)
 
     def step(name, args=None):
@@ -48,19 +48,15 @@ def main() -> int:
     step("advance", {"to": "BUILD_EVIDENCE", "reason": "no pattern, fundamental, macro or news question"})
     r1 = rank["call_id"]
     laggard = rank["output"]["windows"]["20d"]["most_lagging"]
-    step("commit_evidence", {"call_id": r1, "path": "windows.20d.most_lagging", "label": "most lagging stock"})
-    step("commit_evidence", {"call_id": r1, "path": f"windows.20d.peers[ticker={laggard}].lag_vs_sector_median",
-                             "label": "lag vs sector median, 20 days"})
-    step("commit_evidence", {"call_id": r1, "path": "windows.20d.sector_strong", "label": "sector strong"})
+    step("commit_evidence", {"call_id": r1, "path": "windows.20d.most_lagging"})
+    step("commit_evidence", {"call_id": r1, "path": f"windows.20d.peers[ticker={laggard}].lag_vs_sector_median"})
+    step("commit_evidence", {"call_id": r1, "path": "windows.20d.sector_strong"})
     step("advance", {"to": "RUN_BACKTEST", "reason": "a single predefined rule, no variants to preview"})
     bt = step("run_backtest", {"strategy": {"type": "sector_catchup", "sector": "Perakende", "hold": 10}})
     r2 = bt["call_id"]
-    step("commit_evidence", {"call_id": r2, "path": "catchup_study.horizons.10d.hit_rate_outperformed_peers",
-                             "label": "historical 10-day hit rate"})
-    step("commit_evidence", {"call_id": r2, "path": "catchup_study.horizons.10d.n_complete",
-                             "label": "number of historical laggard events"})
-    step("commit_evidence", {"call_id": r2, "path": "scenarios.base.excess_vs_policy_rate",
-                             "label": "strategy vs keeping the money at the policy rate"})
+    step("commit_evidence", {"call_id": r2, "path": "catchup_study.horizons.10d.hit_rate_outperformed_peers"})
+    step("commit_evidence", {"call_id": r2, "path": "catchup_study.horizons.10d.n_complete"})
+    step("commit_evidence", {"call_id": r2, "path": "scenarios.base.excess_vs_policy_rate"})
     gate = step("advance")
     print("risk gate:", json.dumps(gate["gate"], ensure_ascii=False)[:400])
     step("advance")

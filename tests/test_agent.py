@@ -156,8 +156,8 @@ def test_legal_actions_follow_gate_and_evidence(tmp_path):
     # supporting outputs, so that only the evidence rules decide here (contradictions: test_contradictions.py)
     s.calls = {"C1": call("C1", "rank_sector_relative_strength", rank()),
                "C2": call("C2", "run_backtest", catchup_bt())}
-    s.evidence = {"E1": {"tool": "rank_sector_relative_strength", "call_id": "C1", "path": "windows.20d.sector_strong",
-                         "value": True}}
+    s.evidence = {"E1": {"tool": "rank_sector_relative_strength", "call_id": "C1",
+                         "path": "windows.20d.peers[ticker=A].lag_vs_sector_median", "value": -0.08}}
     assert "POTENTIAL_CATCH_UP_CANDIDATE" not in s.legal_actions()                   # no backtest yet
     s.evidence["E2"] = {"tool": "run_backtest", "call_id": "C2",
                         "path": "catchup_study.horizons.10d.hit_rate_outperformed_peers", "value": 0.6}
@@ -282,7 +282,8 @@ def test_table_preview_shows_the_latest_rows_first():
     """Regression: rows were listed oldest first, so the line limit hid the latest disclosed quarter."""
     t = {"quarters": {"columns": ["period", "x"], "rows": [[f"2025/Q{i}", i] for i in range(1, 5)] + [["2026/Q1", 5]]}}
     lines = path_preview(t, 2)
-    assert lines == ['quarters[period=2026/Q1].period = "2026/Q1"', "quarters[period=2026/Q1].x = 5"]
+    # the row key is in the path already ('[period=2026/Q1]'), it is not repeated as a line of its own
+    assert lines == ["quarters[period=2026/Q1].x = 5", "quarters[period=2025/Q4].x = 4"]
 
 
 def test_going_back_to_a_state_that_gave_nothing_new_is_not_offered_again(tmp_path):
@@ -370,3 +371,18 @@ def test_indicator_settings_are_not_the_models_to_change(tmp_path):
         "calculate_indicators"]["function"]["parameters"]["properties"]
     assert "needs 3 positive" in T.calculate_indicators("ASELS", config_overrides={"ichimoku": [1, 2, 3, 4]})["error"]
     assert "error" not in T.calculate_indicators("ASELS", config_overrides={"bollinger": [20, 2.5]})
+
+
+def test_a_state_entered_again_by_going_back_runs_the_call_the_model_went_back_for(tmp_path):
+    """Observed: the call budget counted the calls of the earlier visit, so after going back to LOAD_MARKET_DATA
+    for XU100 the runner advanced without running the call."""
+    steps = [("advance", {}), ("select_universe", {"tickers": ["THYAO"]}), ("advance", {})] + \
+            [("get_stock_history", {"ticker": t}) for t in ("THYAO", "PGSUS", "TAVHL")] + \
+            [("advance", {}), ("check_data_quality", {"tickers": ["THYAO"]}),
+             ("advance", {"to": "BUILD_EVIDENCE", "reason": "only prices needed"}),
+             ("advance", {"to": "LOAD_MARKET_DATA", "reason": "the benchmark is missing"}),
+             ("get_index_history", {"index": "XU100"})]
+    out = run_agent("THYAO XU100'e göre nasıl?", Scripted(steps), db_path=tmp_path / "a.db",
+                    review_fn=auto_review(), verbose=False, max_steps=len(steps))
+    last = [t for t in out["transcript"] if t["call"] and t["call"]["name"] == "get_index_history"]
+    assert last and last[-1]["code"] == "OK" and last[-1].get("executed", True)

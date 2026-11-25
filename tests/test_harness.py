@@ -146,7 +146,10 @@ def test_candidate_needs_its_own_evidence_and_a_backtest(db):
 
 
 def test_candidate_with_backtest_is_accepted(db):
-    s, rank = _to_evidence(db)
+    # 2026-09-10, Perakende, 20 days: the sector is strong and MAVI is its most lagging stock (real data); the
+    # candidate is about MAVI, so MAVI is the analysed stock
+    s, rank = _to_evidence(db, tickers=("MAVI",))
+    assert rank["output"]["windows"]["20d"]["most_lagging"] == "MAVI"
     s.step("commit_evidence", {"call_id": rank["call_id"], "path": "windows.20d.most_lagging"})
     s.step("advance", {"to": "RUN_BACKTEST", "reason": "single rule"})
     bt = s.step("run_backtest", {"strategy": {"type": "sector_catchup", "sector": "Perakende"},

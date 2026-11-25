@@ -50,6 +50,16 @@ def _group_aliases() -> tuple[dict[str, set[str]], dict[str, str]]:
     return names, by_ticker
 
 
+def sectors_named_in(text: str) -> list[str]:
+    """Sector groups of the study universe whose name appears in `text` as a whole name (Turkish-insensitive,
+    a Turkish suffix may follow: 'perakende sektöründe', 'bankacılıkta'). Whole names only: the words of a
+    multi-word label ('yatırım' of 'Holding / Yatırım') are everyday words of a question."""
+    import re
+    names, _ = _group_aliases()
+    t = _norm(text)
+    return sorted({g for alias, gs in names.items() for g in gs if re.search(rf"(?<![a-z0-9]){re.escape(alias)}", t)})
+
+
 def sector_names() -> list[str]:
     """Sector names offered to the model: the group names and the Turkish sector labels of
     config/universe.csv (every one resolves with resolve_group)."""
@@ -100,6 +110,8 @@ def rank_sector_relative_strength(sector: str | None = None, tickers=None, as_of
         warnings.append(f"SMALL_PEER_GROUP: only {len(members)} members")
     if actual_date != as_of:
         warnings.append(f"AS_OF_NOT_TRADING_DAY: last bar used is {actual_date.date()}")
+    from .strategies import positive_days
+    windows = positive_days("windows", windows)
     result = {"sector": name, "members": members, "as_of": str(actual_date.date()), "windows": {},
               "warnings": warnings}
     for h in windows:

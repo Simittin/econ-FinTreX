@@ -442,6 +442,8 @@ def classify_quarter_improvement(ticker: str, start=None, end=None) -> pd.DataFr
 
 
 def fundamental_reaction_study(ticker: str, start=None, end=None, horizons=(1, 5, 20)) -> dict:
+    from .strategies import positive_days
+    horizons = positive_days("horizons", horizons)
     """Do IMPROVING quarters show different post-disclosure abnormal returns than the others?
 
     Descriptive comparison only: small groups and single outliers are flagged; no causal claim.

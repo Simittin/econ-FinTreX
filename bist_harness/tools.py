@@ -507,14 +507,14 @@ OPEN_PARAMS = {
 # Lines of PATHS per tool (answering tools first) and keys that are never useful evidence. The whole PATHS block
 # is also capped: a small model with an 8k context loses the function-call format when the prompt overflows
 # (observed with qwen2.5:7b at ~6.6k tokens of PATHS).
-PREVIEW_LINES = {"run_backtest": 22, "rank_sector_relative_strength": 12, "detect_reversal_events": 20,
-              "test_weekday_pattern": 18, "calculate_fundamental_change": 22, "get_fundamental_metrics": 18,
+PREVIEW_LINES = {"run_backtest": 30, "rank_sector_relative_strength": 16, "detect_reversal_events": 20,
+              "test_weekday_pattern": 18, "calculate_fundamental_change": 30, "get_fundamental_metrics": 18,
               "calculate_indicators": 10, "get_macro_context": 8, "find_support_resistance": 8,
               "get_stock_history": 4, "get_index_history": 4}
 NOISE_KEYS = {"money", "execution", "spec", "trades_sample", "members", "sources", "config", "weekday_table",
               "incomplete_dates", "episode_dates", "counting_rule", "success_rule", "rule", "notes", "change_rule",
               "causality_note", "units", "source", "interpretation_rule", "multiple_testing_note", "last_bars",
-              "cost_assumptions_per_side", "improvement_rule", "growth_basis_note", "peers_list"}
+              "cost_assumptions_per_side", "improvement_rule", "growth_basis_note", "growth_basis", "peers_list"}
 # Envelope keys of every tool output (tools._wrap), not results.
 ENVELOPE_KEYS = {"tool", "inputs", "as_of", "warnings"}
 
@@ -540,17 +540,17 @@ RESULT_FIELDS = {
                              r"^periods\.\w+\.by_regime\.(stable_across_regimes|\w+\.(edge|p_outcome_given_condition|"
                              r"n_condition))$"],
     "calculate_fundamental_change": [r"^company_type$", r"^counts\.", r"^quarters\[.*\]\.label$",
-                                     r"^group_comparison\.(IMPROVING|NOT_IMPROVING)\.abn_vs_xu100_(5|20)d\.mean$",
-                                     r"^fundamental_x_technical\.[^.]+\.abn_vs_xu100_5d\.mean$",
-                                     r"^quarters\[.*\]\.technical_state$", r"^quarters\[.*\]\.abn_vs_(xu100|peers)_(1|5|20)d$",
-                                     r"^group_comparison\.\w+\.abn_vs_(xu100|peers)_(5|20)d\.mean$",
-                                     r"^fundamental_x_technical\.[^.]+\.abn_vs_xu100_20d\.mean$", r"^changes\["],
+                                     r"^changes\[.*\]\.(?!publish_ts)\w+$",
+                                     r"^group_comparison\.\w+\.abn_vs_(xu100|peers)_\d+d\.mean$",
+                                     r"^quarters\[.*\]\.abn_vs_(xu100|peers)_\d+d$",
+                                     r"^fundamental_x_technical\.[^.]+\.abn_vs_xu100_\d+d\.mean$",
+                                     r"^quarters\[.*\]\.technical_state$"],
     "get_fundamental_metrics": [r"^company_type$", r"^quarters\["],
     "calculate_indicators": [r"^states\.", r"^price_vs\.", r"^values\.(rsi|close|kama|supertrend|bb_lower|bb_upper)$"],
     "get_macro_context": [r"change_pct$", r"latest_yoy_inflation$", r"policy_rate\.at_period_end$",
                           r"fed_target_range\.at_period_end", r"real_policy_rate",
                           r"fx_stock_relationship\.(same_period|next_period)\.(correlation|p_value)$"],
-    "find_support_resistance": [r"^levels\[\d\]\.(level|type|touch_count|strength|distance_pct)$", r"^last_close$"],
+    "find_support_resistance": [r"^levels\[[^\]]+\]\.(type|touch_count|strength|distance_pct)$", r"^last_close$"],
     "get_stock_history": [r"^period_return$", r"^last_close$", r"^(first|last)_date$"],
     "get_index_history": [r"^period_return$", r"^last_close$"],
 }

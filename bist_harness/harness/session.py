@@ -26,7 +26,8 @@ from . import evidence as E
 from .contradictions import find_contradictions, unsupported_candidates
 from .entities import question_entities
 from .states import (ACTIONS, CANDIDATE_SOURCES, CANDIDATES, DISCLAIMER, GATE_ALLOWED, HARNESS_ACTIONS,
-                     MANDATORY, PLANNABLE, REQUIRED_TOOL, REVIEW_DECISIONS, SESSION_TOOLS, STATE_ACTIONS,
+                     MANDATORY, NOT_IN_UNIVERSE, PLANNABLE, REQUIRED_TOOL, REVIEW_DECISIONS, SESSION_TOOLS,
+                     STATE_ACTIONS,
                      STATE_TOOLS, STATES, HarnessConfig)
 from .store import Store, dumps, now, observed_summary
 
@@ -107,15 +108,24 @@ class AnalysisSession:
         # the stocks the question names are read from the question, like its dates: the model cannot leave a
         # named stock out of the analysis (see entities.py)
         self.named = question_entities(question, set(load_universe()["ticker"]))
-        # the analysis date is read from the question too: its latest day-precise date (at most AS_OF). Observed:
-        # for 'IS 01.01.2024-31.12.2025, OOS 01.01.2026-10.09.2026' the model selected end=2025-12-31 and the
-        # harness, taking the model's choice as the analysis date, refused the out-of-sample test as look-ahead.
-        past = [d for d in E._dates_in(question) if d <= config.AS_OF]
-        self.question_date = max(past) if past else None
+        # the analysis date is read from the question too (evidence.analysis_date_readings). Observed: for
+        # 'IS 01.01.2024-31.12.2025, OOS 01.01.2026-10.09.2026' the model selected end=2025-12-31 and the harness,
+        # taking the model's choice as the analysis date, refused the out-of-sample test as look-ahead. With
+        # several readings (one date: 'as of' or 'since'; 9/10/2026: day or month first) select_universe offers
+        # them as `end` and the model's choice becomes the analysis date.
+        self.date_readings = E.analysis_date_readings(question)
+        only = self.date_readings[0] if len(self.date_readings) == 1 else None
+        self.question_date = only if only and only <= config.AS_OF else None
         for t in self.named["unknown"]:
             self.issues.append(quality._issue("UNKNOWN_TICKER_OR_NO_PRICES",
                                               f"the question names {t}, which is not in the study universe "
                                               "(config/universe.csv): there is no data for it", ticker=t))
+        available = tools.param_choices()["index"]
+        for x in self.named["indices"]:
+            if x not in available:
+                self.issues.append(quality._issue("INDEX_NOT_IN_DATA",
+                                                  f"the question names {x}, a Borsa Istanbul index; the system has "
+                                                  f"data only for {available}: {x} cannot be measured"))
 
     # ------------------------------------------------------------------ helpers
     def _result(self, ok: bool, code: str, detail: str = "", kind: str = "action", name: str = "", args=None,
@@ -129,9 +139,9 @@ class AnalysisSession:
     @property
     def analysis_date(self) -> str:
         """The date the question is asked at. Nothing after it may be used, not only nothing after AS_OF:
-        'as of 30.06.2025' must not see July 2025. It is the latest date the QUESTION names (at most AS_OF);
-        without a date in the question, the selected period end; otherwise AS_OF. A single date is read as
-        'as of' (the safe reading): 'since 01.01.2025' would be too restrictive, never a leak (limitation)."""
+        'as of 30.06.2025' must not see July 2025. It is read from the QUESTION (evidence.analysis_date_readings):
+        its latest date when it names a period; the reading chosen in select_universe when its date has several
+        readings ('as of' or 'since'); without a date, the selected period end; otherwise AS_OF."""
         return self.question_date or (self.period or {}).get("end") or config.AS_OF
 
     @property
@@ -156,16 +166,24 @@ class AnalysisSession:
         return [a for a in acts if a not in CANDIDATES
                 or (used & CANDIDATE_SOURCES[a] and "run_backtest" in used and a not in contradicted)]
 
-    def repeated_here(self) -> set[str]:
-        """Tools whose identical successful call was repeated during the current visit of this state. Their
-        result is already there (deterministic), so offering them again only invites another repeat."""
-        out = set()
+    def _this_visit(self) -> list[dict]:
+        """Steps of the current visit of this state (since the harness last entered it), oldest first. A state
+        entered again by going back is a new visit: what was done in an earlier visit does not count there."""
+        out = []
         for r in reversed(self.steps):
             if r["state"] != self.state:
                 break
-            if r["code"] == "REPEATED_STEP" and r["kind"] == "tool":
-                out.add(r["name"])
-        return out
+            out.append(r)
+        return out[::-1]
+
+    def tools_this_visit(self) -> list[str]:
+        """Tools called successfully during the current visit of this state, in order."""
+        return [r["name"] for r in self._this_visit() if r["kind"] == "tool" and r["ok"]]
+
+    def repeated_here(self) -> set[str]:
+        """Tools whose identical successful call was repeated during the current visit of this state. Their
+        result is already there (deterministic), so offering them again only invites another repeat."""
+        return {r["name"] for r in self._this_visit() if r["code"] == "REPEATED_STEP" and r["kind"] == "tool"}
 
     def contradictions(self) -> dict:
         """Orchestrator contradiction check over every successful call of the session (doc section 20)."""
@@ -173,7 +191,7 @@ class AnalysisSession:
             return {"blocking": {}, "info": []}
         res = find_contradictions(self.calls)
         # a candidate must also be supported by the COMMITTED evidence, not only uncontradicted (doc section 25)
-        for a, fs in unsupported_candidates(self.evidence, self.calls).items():
+        for a, fs in unsupported_candidates(self.evidence, self.calls, (self.universe or {}).get("tickers")).items():
             res["blocking"].setdefault(a, []).extend(fs)
         return res
 
@@ -317,7 +335,7 @@ class AnalysisSession:
     def next_hint(self) -> str:
         """Deterministic guidance for the next step, from the exit conditions (procedural memory)."""
         s = self.state
-        made_here = any(c["state"] == s and c["status"] == "ok" for c in self.calls.values())
+        made_here = bool(self.tools_this_visit())
         if s == "START":
             return "Call advance."
         if self.blocked and STATES.index(s) < STATES.index("RISK_GATE") and (s != "SELECT_UNIVERSE" or self.universe):
@@ -326,8 +344,13 @@ class AnalysisSession:
                     "conclude ANALYSIS_UNSAFE, explaining why.")
         if s == "SELECT_UNIVERSE":
             if not self.universe:
-                return ("Call select_universe: tickers and/or sector; end = the date the question asks about; leave "
+                hint = ("Call select_universe: tickers and/or sector; end = the date the question asks about; leave "
                         "start empty so that the full history (statistics, backtests) is used.")
+                if len(self.date_readings) > 1:
+                    hint += (f" The question's date can be read in more than one way: end is one of "
+                             f"{self.date_readings}. Choose the question's own date if it asks AS OF that date; "
+                             f"choose {config.AS_OF} (the data end) if it asks about the period SINCE that date.")
+                return hint
             if self.plan is None and self.cfg.enforce_states:
                 return ("The universe is selected. Call plan_analysis(states=[...]) with ONLY the analysis states this "
                         f"question needs, from {PLANNABLE}; the others will be skipped. Then call advance.")
@@ -371,7 +394,7 @@ class AnalysisSession:
         # list the tools of this state not called yet: 'call one tool, then advance' made the model skip the tool
         # that answered the question (observed twice: calculate_fundamental_change never called for 1/5/20-day
         # reactions). Repeats stay excluded (REPEATED_STEP, repeated_here) and the call budget still applies.
-        called = {c["tool"] for c in self.calls.values() if c["state"] == s and c["status"] == "ok"}
+        called = set(self.tools_this_visit())
         left = [t for t in STATE_TOOLS[s] if t not in called and t not in SESSION_TOOLS]
         if made_here:
             if left:
@@ -555,7 +578,23 @@ class AnalysisSession:
                                 name="select_universe", args=args)
         focus = [str(t).strip().upper().replace(".IS", "") for t in (tickers or [])]
         group, members = None, []
-        if sector:
+        outside = sector == NOT_IN_UNIVERSE
+        if outside:
+            # the model reads the question; the harness checks what it can read itself: a sector of the universe
+            # named in the question cannot be 'not in the universe'
+            from ..sector import sectors_named_in
+            # nor can a question that names a stock of the universe: it has an analysable subject (observed:
+            # for stock-only questions about ASELS and THYAO the model chose the exit, 'no sector in the list',
+            # and two answerable questions became ANALYSIS_UNSAFE)
+            named_sectors = sectors_named_in(self.question)
+            if named_sectors or self.named["in_universe"]:
+                what = (f"{named_sectors}, a sector of the study universe: choose it" if named_sectors else
+                        f"{self.named['in_universe']}, stocks of the study universe: give them as tickers (a "
+                        "question about stocks needs no sector)")
+                return self._result(False, "BAD_ARGUMENTS", f"the question names {what}; {NOT_IN_UNIVERSE} is "
+                                    "only for a question about a sector that is not in the list",
+                                    name="select_universe", args=args)
+        elif sector:
             try:
                 group, members = resolve_group(sector)
             except ValueError as ex:
@@ -575,7 +614,12 @@ class AnalysisSession:
                              f"= {'their own sector ' + own[0] if len(own) == 1 else 'none (different sectors)'}")
                 group, members = resolve_group(own[0]) if len(own) == 1 else (None, [])
         focus = focus or members
-        if not focus:
+        if outside:
+            self.issues.append(quality._issue("SECTOR_NOT_IN_UNIVERSE",
+                                              "the sector the question asks about is not in the study universe "
+                                              "(config/universe.csv): there are no peer data for it"))
+            notes.append("the question's sector is not in the study universe: the analysis will be ANALYSIS_UNSAFE")
+        elif not focus:
             return self._result(False, "BAD_ARGUMENTS", "give tickers and/or a sector", name="select_universe",
                                 args=args)
         if len(focus) > self.cfg.max_focus_tickers:
@@ -596,6 +640,25 @@ class AnalysisSession:
         except ValueError as ex:
             return self._result(False, "BAD_ARGUMENTS", f"dates must be YYYY-MM-DD: {ex}", name="select_universe",
                                 args=args)
+        if len(self.date_readings) > 1:
+            # the model chooses the reading of the question's date; without a choice, the earliest reading (the
+            # most restrictive one: it can only leave data out, never use data after the question's date)
+            chosen = str(e_req.date()) if end else self.date_readings[0]
+            if chosen not in self.date_readings:
+                return self._result(False, "BAD_ARGUMENTS", f"the question's date gives end = one of "
+                                    f"{self.date_readings}", name="select_universe", args=args)
+            e_req = pd.Timestamp(chosen)
+            if chosen <= config.AS_OF:
+                self.question_date = chosen
+            mentions = E.date_mentions(self.question)
+            readings = sorted({r for r in mentions[0] if r}) if len(mentions) == 1 else []
+            if chosen == config.AS_OF and readings and chosen not in readings:
+                notes.append(f"the question's date ({' / '.join(readings)}) is read as the START of the period "
+                             f"(since); analysis date {chosen}")
+                if not start and len(readings) == 1:
+                    s = pd.Timestamp(readings[0])
+            else:
+                notes.append(f"analysis date {chosen}: the question is asked as of this date")
         if e_req > pd.Timestamp(config.AS_OF):
             self.issues.append(quality._issue("LOOKAHEAD_DATE_AFTER_AS_OF",
                                               f"requested period ends {e_req.date()}, after {config.AS_OF}"))
@@ -776,7 +839,10 @@ class AnalysisSession:
                 else frozenset()
             problems += E.check_explanation(explanation or "", nums, dates, set(self.evidence),
                                             require_citation=not (unanswerable and not self.evidence),
-                                            quoted_future=quoted, as_of=self.analysis_date)
+                                            quoted_future=quoted, as_of=self.analysis_date,
+                                            day_counts={d for e in self.evidence.values()
+                                                        for d in E.path_day_counts(e["path"])})
+            problems += E.check_script(explanation or "", self.question)
             problems += E.check_entities(explanation or "", set(load_universe()["ticker"]), self._entity_support())
             if action in ACTIONS and action not in GATE_ALLOWED[self.gate]:
                 problems.append(f"GATE_FORBIDS: gate is {self.gate}; allowed actions: "

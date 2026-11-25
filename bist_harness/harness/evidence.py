@@ -9,8 +9,10 @@
 from __future__ import annotations
 
 import contextlib
+import datetime
 import json
 import re
+from functools import lru_cache
 
 from .. import config
 
@@ -71,8 +73,10 @@ def _select(cur, sel: str, where: str):
 
 
 # ----------------------------------------------------------------------------- numbers and dates
-_ISO = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})(?:[ T]\d{2}:\d{2}(?::\d{2})?)?\b")
-_TR_DATE = re.compile(r"\b(\d{1,2})[./](\d{1,2})[./](\d{4})\b")
+# A date ends where its digits end: a Turkish suffix may follow without apostrophe ('01.01.2025ten beri').
+_ISO = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})(?:[ T]\d{2}:\d{2}(?::\d{2})?)?(?!\d)")
+# 05.08.2026 (Turkish, day first) or 5/8/2026: written with slashes, day and month may come in either order
+_TR_DATE = re.compile(r"\b(\d{1,2})([./])(\d{1,2})\2(\d{4})(?!\d)")
 # Full month names only (Turkish with and without diacritics, English): abbreviations such as 'mar' or
 # 'dec' would also match ordinary words ('market 2026', 'decline 2026').
 MONTHS = {m: i + 1 for i, names in enumerate([
@@ -83,8 +87,8 @@ MONTHS = {m: i + 1 for i, names in enumerate([
 ]) for m in names}
 _M = "|".join(sorted(MONTHS, key=len, reverse=True))
 _SUFFIX = r"(?:'?[a-zıüşöçğ]{0,4})"                                       # Ekim'de, Ekimde, Ağustos'ta
-_DAY_MONTH_YEAR = re.compile(rf"\b(\d{{1,2}})\s+({_M}){_SUFFIX}\s+(\d{{4}})\b", re.IGNORECASE)   # 15 Ekim 2026
-_MONTH_DAY_YEAR = re.compile(rf"\b({_M})\s+(\d{{1,2}}),?\s+(\d{{4}})\b", re.IGNORECASE)          # October 15, 2026
+_DAY_MONTH_YEAR = re.compile(rf"\b(\d{{1,2}})\s+({_M}){_SUFFIX}\s+(\d{{4}})(?!\d)", re.IGNORECASE)   # 15 Ekim 2026
+_MONTH_DAY_YEAR = re.compile(rf"\b({_M})\s+(\d{{1,2}}),?\s+(\d{{4}})(?!\d)", re.IGNORECASE)          # October 15, 2026
 _MONTH_YEAR = re.compile(rf"\b({_M}){_SUFFIX}\s+(\d{{4}})\b", re.IGNORECASE)                     # Ekim 2026
 _PERIOD = re.compile(r"\b(\d{4})\s*/?\s*(?:Q|Ç)\s*([1-4])\b", re.IGNORECASE)
 _IDS = re.compile(r"\b[EC]\d+\b")
@@ -93,25 +97,83 @@ _LIST_MARK = re.compile(r"(?m)^\s*\d+[.)]\s")
 SCALES = {"bin": 1e3, "thousand": 1e3, "milyon": 1e6, "million": 1e6, "mn": 1e6, "milyar": 1e9, "billion": 1e9,
           "mlr": 1e9, "bn": 1e9, "trilyon": 1e12, "trillion": 1e12}
 _S = "|".join(sorted(SCALES, key=len, reverse=True))
-_NUM = re.compile(rf"(?<![\w.,])[-+−]?\d+(?:[.,]\d+)*(?:\s?%|\s(?:{_S})(?![^\W\d_]))?", re.IGNORECASE)
+# A percent sign before the number (Turkish: '%20') or after it ('20%') is part of the written number.
+_NUM = re.compile(rf"(?<![\w.,])(?:%\s?)?[-+−]?\d+(?:[.,]\d+)*(?:\s?%|\s(?:{_S})(?![^\W\d_]))?", re.IGNORECASE)
 _SCALE_END = re.compile(rf"\s({_S})$", re.IGNORECASE)
 _YEAR = re.compile(r"^(19|20)\d{2}$")
 
 
+def _iso(y, m, d) -> str | None:
+    """'YYYY-MM-DD' of a real calendar day, None otherwise (31.02.2025)."""
+    try:
+        return datetime.date(int(y), int(m), int(d)).isoformat()
+    except ValueError:
+        return None
+
+
+def date_mentions(text: str) -> list[tuple[str | None, str | None]]:
+    """Every day-precise date written in the text, as its (day-first, month-first) readings, in order.
+
+    2026-08-05, 05.08.2026, 5 Ağustos 2026 and August 5, 2026 have one reading (both elements equal): ISO and
+    month names are unambiguous, and a date written with dots is day-first (the Turkish convention). A date
+    written with slashes, 9/10/2026, is 9 October in the day-first reading and September 10 in the month-first
+    reading (observed: an English question's '9/10/2026' was read as 9 October and the question was refused as
+    asking about the future). A reading that is not a calendar day is None."""
+    found = []
+    for m in _ISO.finditer(text):
+        r = _iso(*m.group(1, 2, 3))
+        found.append((m.start(), (r, r)))
+    for m in _TR_DATE.finditer(text):
+        a, sep, b, y = m.groups()
+        dmy = _iso(y, b, a)
+        found.append((m.start(), (dmy, _iso(y, a, b) if sep == "/" else dmy)))
+    for m in _DAY_MONTH_YEAR.finditer(text):
+        r = _iso(m.group(3), MONTHS[m.group(2).lower()], m.group(1))
+        found.append((m.start(), (r, r)))
+    for m in _MONTH_DAY_YEAR.finditer(text):
+        r = _iso(m.group(3), MONTHS[m.group(1).lower()], m.group(2))
+        found.append((m.start(), (r, r)))
+    return [rd for _, rd in sorted(found, key=lambda x: x[0]) if rd != (None, None)]
+
+
 def _dates_in(text: str) -> list[str]:
-    """Day-precise dates in any of: 2026-08-05, 05.08.2026, 5/8/2026, 5 Ağustos 2026, August 5, 2026."""
-    out = [f"{y}-{m}-{d}" for y, m, d in _ISO.findall(text)]
-    out += [f"{y}-{int(m):02d}-{int(d):02d}" for d, m, y in _TR_DATE.findall(text)]
-    out += [f"{y}-{MONTHS[m.lower()]:02d}-{int(d):02d}" for d, m, y in _DAY_MONTH_YEAR.findall(text)]
-    out += [f"{y}-{MONTHS[m.lower()]:02d}-{int(d):02d}" for m, d, y in _MONTH_DAY_YEAR.findall(text)]
-    return out
+    """Every reading of every day-precise date in the text (see date_mentions), in order, without repeats."""
+    return list(dict.fromkeys(r for rd in date_mentions(text) for r in rd if r))
+
+
+def analysis_date_readings(question: str, as_of: str | None = None) -> list[str]:
+    """The dates the question can be asked at (its analysis date), one per reading of its dates.
+
+    * Two or more different dates (a period, in- and out-of-sample): the latest one at most `as_of`.
+    * One date: it is the date the question is asked at ('31.03.2025 itibarıyla', as of) OR the start of the
+      period it asks about ('01.01.2025'ten beri', since: then the analysis date is `as_of`). The words that tell
+      the two apart belong to the language of the question, so the harness does not guess: both readings are
+      offered and the model chooses (observed: 'since 01.01.2025' was read as 'as of', all later data refused).
+    * A question written with slashes is read in both day/month orders, each applied to the whole question.
+    No date: []. A reading after `as_of` is kept: choosing it makes the question one about the future."""
+    as_of = as_of or config.AS_OF
+    mentions = date_mentions(question)
+    out = set()
+    for k in (0, 1):                                          # day-first, month-first
+        rs = [rd[k] for rd in mentions]
+        if not rs or None in rs:
+            continue                                          # not a valid reading of this question
+        distinct = set(rs)
+        if len(distinct) == 1:
+            d = rs[0]
+            out |= {d, as_of} if d <= as_of else {d}
+        else:
+            past = [r for r in distinct if r <= as_of]
+            if past:
+                out.add(max(past))
+    return sorted(out)
 
 
 def future_mentions(text: str, as_of: str | None = None) -> list[str]:
-    """Anything in free text that points after `as_of` (default AS_OF): a date, a month ('Ekim 2026'), a quarter
-    or a year."""
+    """Anything in free text that points after `as_of` (default AS_OF): a date (after it in every reading), a
+    month ('Ekim 2026'), a quarter or a year."""
     as_of = as_of or config.AS_OF
-    found = [d for d in _dates_in(text) if d > as_of]
+    found = [r for rd in date_mentions(text) if all(x > as_of for x in rd if x) for r in dict.fromkeys(rd) if r]
     found += [f"{m} {y}" for m, y in _MONTH_YEAR.findall(text) if f"{y}-{MONTHS[m.lower()]:02d}" > as_of[:7]]
     for y, q in _PERIOD.findall(text):
         # a quarter ending after AS_OF cannot have been reported by AS_OF (2026/Q3 ends 30 September)
@@ -144,7 +206,62 @@ def collect(obj, numbers: list[float], dates: set[str], texts: list[str]) -> Non
             collect(v, numbers, dates, texts)
 
 
+@lru_cache(maxsize=1)
+def _named_numbers() -> re.Pattern | None:
+    """Names that contain a number ('BIST 100'): the number is part of a name, not a claim. Read from the
+    project glossary, the same vocabulary that tells stock codes from other words (entities.py). A Turkish
+    suffix may follow ('BIST 100'e', 'BIST 100ün'); another digit may not ('BIST 1000' is not the name)."""
+    from .entities import glossary_terms
+    names = sorted((t for t in glossary_terms() if re.search(r"\d", t)), key=len, reverse=True)
+    if not names:
+        return None
+    return re.compile(r"(?<!\w)(?:" + "|".join(re.escape(n).replace(r"\ ", r"\s+") for n in names) + r")(?!\d)",
+                      re.IGNORECASE)
+
+
+# The tools' language for a horizon or window in a key: '5d', 'abn_vs_xu100_20d' (one definition, also used to
+# rank what the model is shown: agent.path_preview).
+DAY_HORIZON = re.compile(r"(?:^|_)(\d+)d$")
+
+
+def path_day_counts(path: str) -> set[int]:
+    """Day counts that name a part of an evidence path: 'catchup_study.horizons.5d.hit_rate' -> {5},
+    'windows.20d.most_lagging' -> {20}. The path says WHAT the value is (the 5-day horizon, the 20-day window),
+    so an explanation may name the day count (observed: '5 günlük isabet' refused although the committed path
+    was horizons.5d). A day count is a count: it supports a plain whole number only ('20 gün'), never a
+    percentage or a decimal ('%20' stays unsupported)."""
+    return {int(d) for key, _ in _SEG.findall(path) for d in DAY_HORIZON.findall(key.strip())}
+
+
+def _scripts(text: str) -> dict[str, int]:
+    """Letters of a text by writing system (LATIN, CJK, CYRILLIC, ARABIC, ...), from the Unicode names."""
+    import unicodedata
+    out: dict[str, int] = {}
+    for ch in text:
+        if ch.isalpha():
+            script = unicodedata.name(ch, "UNKNOWN").split()[0]
+            out[script] = out.get(script, 0) + 1
+    return out
+
+
+def check_script(text: str, question: str) -> list[str]:
+    """The explanation is written in the language of the question; what the harness can check without a word
+    list is the writing system (observed: qwen2.5:7b answered a Turkish question in Chinese). A few letters of
+    another script (a symbol, a quoted name) are tolerated."""
+    q, t = _scripts(question), _scripts(text)
+    if not q or not t:
+        return []
+    foreign = {s: n for s, n in t.items() if s not in q}
+    if sum(foreign.values()) > max(3, 0.05 * sum(t.values())):
+        return [f"LANGUAGE_MISMATCH: the explanation is written in {sorted(foreign)} letters; write it in the "
+                f"language of the question ({sorted(q)} letters)"]
+    return []
+
+
 def _strip(text: str) -> str:
+    named = _named_numbers()
+    if named is not None:
+        text = named.sub(" ", text)
     text = _ISO.sub(" ", text)
     text = _TR_DATE.sub(" ", text)
     text = _DAY_MONTH_YEAR.sub(" ", text)
@@ -222,8 +339,11 @@ def check_entities(text: str, known: set[str], support_texts: list[str]) -> list
 
 def check_explanation(text: str, allowed_numbers: list[float], allowed_dates: set[str],
                       evidence_ids: set[str], require_citation: bool = True,
-                      quoted_future: set[str] | frozenset = frozenset(), as_of: str | None = None) -> list[str]:
+                      quoted_future: set[str] | frozenset = frozenset(), as_of: str | None = None,
+                      day_counts: set[int] | frozenset = frozenset()) -> list[str]:
     """Problems that make an explanation unacceptable (empty list = OK).
+
+    day_counts = the day counts of the committed evidence paths (path_day_counts): plain whole numbers only.
 
     as_of = the analysis date of the question (default: the data cut-off AS_OF).
     require_citation=False and quoted_future are only used for an ANALYSIS_UNSAFE conclusion of a question
@@ -237,12 +357,14 @@ def check_explanation(text: str, allowed_numbers: list[float], allowed_dates: se
     unknown = sorted(cited - evidence_ids)
     if unknown:
         problems.append(f"UNKNOWN_EVIDENCE_ID: {unknown} were not committed")
-    for d in _dates_in(text):
-        if d > as_of:
-            if d not in quoted_future:
-                problems.append(f"LOOKAHEAD_DATE: {d} is after the analysis date {as_of}")
-        elif d not in allowed_dates:
-            problems.append(f"UNSUPPORTED_DATE: {d} is not in the committed evidence or the question")
+    for rd in date_mentions(text):
+        readings = [r for r in dict.fromkeys(rd) if r]
+        past = [r for r in readings if r <= as_of]
+        if not past:                                   # after the analysis date in every reading
+            if not set(readings) & set(quoted_future):
+                problems.append(f"LOOKAHEAD_DATE: {' / '.join(readings)} is after the analysis date {as_of}")
+        elif not set(past) & allowed_dates:
+            problems.append(f"UNSUPPORTED_DATE: {' / '.join(past)} is not in the committed evidence or the question")
     allowed_years = {str(int(a)) for a in allowed_numbers if a == int(a)}
     for m in future_mentions(text, as_of):
         if not re.match(r"^\d{4}-\d{2}-\d{2}$", m) and m not in quoted_future:   # exact dates: see above
@@ -257,6 +379,8 @@ def check_explanation(text: str, allowed_numbers: list[float], allowed_dates: se
             continue
         if quoted_future and (tok in quoted_years or re.search(rf"\b{re.escape(tok)}\b", quoted_text)):
             continue                                              # part of the quoted future date
+        if re.fullmatch(r"\d+", tok) and int(tok) in day_counts:
+            continue                                              # '20 gün' of a committed 20d path
         if not number_supported(tok, allowed_numbers):
             problems.append(f"UNSUPPORTED_NUMBER: {tok} is not in the committed evidence (tools calculate; "
                             "do not derive or round differently)")

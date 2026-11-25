@@ -6,6 +6,7 @@ DATA_DIR = ROOT / "data"
 RAW_DIR = DATA_DIR / "raw"
 CONFIG_DIR = ROOT / "config"
 GLOSSARY_PATH = CONFIG_DIR / "glossary.csv"   # terms of the project (sources, indices, currencies)
+LISTED_PATH = CONFIG_DIR / "bist_listed.csv"  # stock codes listed on Borsa Istanbul (scripts/fetch_bist_listed.py)
 
 # Point-in-time rules (fixed by the course test protocol).
 ANALYSIS_START = "2024-01-01"   # events, statistics and backtests start here

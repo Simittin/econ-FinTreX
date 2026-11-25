@@ -63,6 +63,7 @@ def test_every_offered_value_is_accepted_by_the_tool(param):
 
 
 def test_offered_schemas_carry_every_closed_set(tmp_path):
+    from bist_harness.harness.states import NOT_IN_UNIVERSE
     s = AnalysisSession("AKBNK ve EREGL?", db_path=tmp_path / "s.db")
     s.step("advance")
     s.step("select_universe", {"tickers": TICKERS})
@@ -75,7 +76,9 @@ def test_offered_schemas_carry_every_closed_set(tmp_path):
             for p, spec in f["function"]["parameters"]["properties"].items():
                 if p in ch:
                     enum = spec.get("enum") or spec.get("items", {}).get("enum")
-                    assert enum == ch[p], (f["function"]["name"], p)
+                    # select_universe adds the one exit of the sector list (states.NOT_IN_UNIVERSE)
+                    extra = [NOT_IN_UNIVERSE] if (f["function"]["name"], p) == ("select_universe", "sector") else []
+                    assert enum == ch[p] + extra, (f["function"]["name"], p)
                     seen.add(p)
     assert seen == set(ch) - {"condition"}               # 'condition' lives inside the strategy schema
 

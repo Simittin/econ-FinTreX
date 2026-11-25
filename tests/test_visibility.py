@@ -83,3 +83,71 @@ def test_offered_paths_are_exactly_the_listed_paths(tmp_path):
     shown = set(_re.findall(r'call_id="(C\d+)" path="([^"]+)"', "\n".join(paths_block(s))))
     offered = {(cid, p) for cid, paths in evidence_paths(s) for p in paths}
     assert offered == shown
+
+
+# ----------------------------------------------------------------------------- what the question asks is shown
+def _shown(tool, args, question="", named=()):
+    from bist_harness.harness.agent import preview_focus
+    out = tools.REGISTRY[tool](**args)
+    assert "error" not in out, out.get("error")
+    lines = path_preview(out, PREVIEW_LINES.get(tool, 6), tool, preview_focus(args, question, named))
+    return [ln.split(" = ", 1)[0] for ln in lines]
+
+
+def test_the_horizon_the_call_asks_for_is_shown_first():
+    """Observed: for a 20-day catch-up question the 5- and 10-day hit rates were shown and the 20-day one was cut."""
+    shown = _shown("run_backtest", {"strategy": {"type": "sector_catchup", "tickers": ["BIMAS", "MGROS", "MAVI"],
+                                                 "hold": 20}}, "5, 10 ve 20 gün içinde kapanmış mı?")
+    assert shown[0].startswith("catchup_study.horizons.20d.")
+    for h in ("5d", "10d", "20d"):
+        assert f"catchup_study.horizons.{h}.hit_rate_outperformed_peers" in shown
+
+
+def test_a_window_nobody_asked_for_comes_after_the_asked_ones():
+    shown = _shown("rank_sector_relative_strength", {"sector": "Perakende"}, "son 20 işlem gününde geride kalan?")
+    assert "windows.20d.most_lagging" in shown
+    first_60 = next((i for i, p in enumerate(shown) if ".60d." in p), len(shown))
+    assert all(".60d." not in p for p in shown[:first_60]) and first_60 > shown.index("windows.20d.most_lagging")
+
+
+def test_the_window_given_in_the_call_shows_every_peer():
+    shown = _shown("rank_sector_relative_strength", {"tickers": ["BIMAS", "MGROS", "MAVI"], "windows": [20]})
+    for t in ("BIMAS", "MGROS", "MAVI"):
+        assert f"windows.20d.peers[ticker={t}].lag_vs_sector_median" in shown
+
+
+def test_the_conditions_the_call_asks_for_are_shown():
+    """Question 3 of the sample set compares two combined conditions."""
+    shown = _shown("detect_reversal_events", {"ticker": "ASELS", "event": "BB_LOWER_TOUCH",
+                                              "conditions": ["RSI_LOCAL_LOW & VOLUME_HIGH",
+                                                             "SUPERTREND_BEARISH & BELOW_CLOUD"]},
+                   "Bunların kaçında fiyat 5 gün içinde yükseldi?")
+    for c in ("RSI_LOCAL_LOW & VOLUME_HIGH", "SUPERTREND_BEARISH & BELOW_CLOUD"):
+        assert f"conditions.{c}.success_rate_5d" in shown and f"conditions.{c}.n_complete" in shown
+
+
+def test_fundamental_changes_show_the_metrics_not_the_row_key():
+    """Observed: changes[period=...].period and .growth_basis were shown, the EBITDA margin never."""
+    shown = _shown("calculate_fundamental_change", {"ticker": "TUPRS", "start": "2024-01-01"},
+                   "FAVÖK marjı nasıl değişti? 1, 5 ve 20 günlük getiriler?")
+    assert any(p.endswith(".ebitda_margin_q") for p in shown)
+    assert any(p.endswith(".net_debt_to_ebitda_ttm") for p in shown)
+    assert not any(p.endswith((".period", ".growth_basis")) for p in shown)
+    assert sum(p.endswith(".label") for p in shown) >= 3                      # more than the latest quarter
+
+
+def test_a_stock_the_question_names_is_shown_before_its_peers():
+    shown = _shown("rank_sector_relative_strength", {"sector": "Perakende", "windows": [20]},
+                   "MAVI sektörünün gerisinde mi?", named=["MAVI"])
+    peers = [p for p in shown if "peers[" in p]
+    assert peers and all("ticker=MAVI" in p for p in peers[:3])
+
+
+def test_a_table_not_ordered_by_time_keeps_the_tools_order():
+    """Observed: the support/resistance table (strongest level first) was reversed like a quarter table, so the
+    weakest and farthest level was shown and the strongest resistance never; its distance was never shown."""
+    out = tools.REGISTRY["find_support_resistance"](ticker="ASELS")
+    first = out["levels"]["rows"][0][0]
+    shown = _shown("find_support_resistance", {"ticker": "ASELS"})
+    assert shown[0] == f"levels[level={first}].type"
+    assert f"levels[level={first}].distance_pct" in shown and f"levels[level={first}].strength" in shown

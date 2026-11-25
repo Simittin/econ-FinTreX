@@ -13,7 +13,10 @@ reviewer (doc section 27) and logged.
 """
 from __future__ import annotations
 
+import re
+
 from ..quality import THRESHOLDS
+from ..strategies import STRATEGY_TYPES
 
 COIN_FLIP = 0.5
 MIN_COUNT = THRESHOLDS["very_small_sample"]          # fewer observations than this cannot support a candidate
@@ -248,14 +251,73 @@ VERIFICATION_NEEDED = {
 }
 
 
-def unsupported_candidates(evidence: dict, calls: dict) -> dict[str, list[dict]]:
+_LAG_PATH = re.compile(r"^windows\.(\w+)\.(?:peers\[ticker=([^\]]+)\]\.\w+|(most_lagging))$")
+
+
+def _catchup_situation(e: dict, c: dict, focus) -> tuple[str, str, str | None] | None:
+    """(window, stock, problem) of a committed sector-lag value, or None if `e` is not one. The claim of a
+    catch-up candidate is the window and the stock of the committed evidence (observed: a laggard in the 60-day
+    window, of a stock the question did not ask about, let the candidate pass for a 20-day question).
+    problem = None when, in THAT window, the sector is strong and THAT stock is a laggard of the analysis focus."""
+    if c["tool"] != "rank_sector_relative_strength":
+        return None
+    m = _LAG_PATH.match(e["path"])
+    if not m:
+        return None
+    win = m.group(1)
+    stock = m.group(2) or (e["value"] if m.group(3) else None)
+    if not isinstance(stock, str):
+        return None
+    w = (c["output"].get("windows") or {}).get(win) or {}
+    peer = next((p for p in w.get("peers", []) if p.get("ticker") == stock), {})
+    if focus and stock not in focus:
+        problem = f"{stock} is not a stock this analysis is about ({sorted(focus)})"
+    elif not w.get("sector_strong"):
+        problem = f"the sector is not strong in the {win} window"
+    elif not peer.get("is_laggard"):
+        problem = f"{stock} is not a laggard in the {win} window"
+    else:
+        problem = None
+    return win, stock, problem
+
+
+def _backtest_window(c: dict) -> str:
+    spec = c["output"].get("spec") or {}
+    return f"{spec.get('window', STRATEGY_TYPES['sector_catchup']['optional']['window'])}d"
+
+
+def _catchup_claim(items: list, focus) -> list[dict]:
+    """The committed catch-up claim must be a real catch-up situation, and its verification must test it."""
+    sits = [x for e, c in items if (x := _catchup_situation(e, c, focus))]
+    good = {(w, t) for w, t, problem in sits if problem is None}
+    a = "POTENTIAL_CATCH_UP_CANDIDATE"
+    if not good:
+        seen = "; ".join(f"{w} {t}: {problem}" for w, t, problem in sits) or "no sector-lag value committed"
+        return [_finding("CATCHUP_SITUATION_NOT_COMMITTED", a, "",
+                         "the committed evidence must show the analysed stock lagging (is_laggard) in a window where "
+                         "its sector is strong: commit windows.<window>.peers[ticker=<stock>].lag_vs_sector_median of "
+                         f"such a window ({seen})", True)]
+    tested = {_backtest_window(c) for e, c in items
+              if c["tool"] == "run_backtest" and _strategy_type(c) == "sector_catchup"}
+    if tested and not tested & {w for w, _ in good}:
+        return [_finding("CATCHUP_WINDOW_MISMATCH", a, "",
+                         f"the lag is measured over {sorted({w for w, _ in good})} but the committed sector_catchup "
+                         f"backtest tests a lag over {sorted(tested)}: backtest the same window "
+                         "(strategy.window)", True)]
+    return []
+
+
+def unsupported_candidates(evidence: dict, calls: dict, focus=None) -> dict[str, list[dict]]:
     """Candidates that the COMMITTED evidence does not justify (doc section 25: the committed set is what
     'actually justifies' the conclusion). A candidate needs (1) at least one committed value that supports it
-    and (2) its historical verification in the committed set."""
+    and (2) its historical verification in the committed set; a catch-up candidate also (3) a committed lag of a
+    focus stock in a strong-sector window, tested by its backtest (focus = the analysis' stocks)."""
     out = {}
     items = [(e, calls[e["call_id"]]) for e in evidence.values() if e.get("call_id") in calls]
     for action, need in SUPPORT_NEEDED.items():
         found = []
+        if action == "POTENTIAL_CATCH_UP_CANDIDATE":
+            found += _catchup_claim(items, set(focus or ()))
         if not any(_supports(action, e, c) for e, c in items):
             found.append(_finding("COMMITTED_EVIDENCE_DOES_NOT_SUPPORT", action, "",
                                   f"the committed evidence has no value that supports {action}: commit {need}, or "

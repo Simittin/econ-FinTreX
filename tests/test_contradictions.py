@@ -83,6 +83,10 @@ def test_fundamental_rules_and_notes_never_block():
     assert FU not in notes["blocking"]
 
 
+LAG_A = {"tool": "rank_sector_relative_strength", "call_id": "C1", "args": {}, "meaning": "",
+         "path": "windows.20d.peers[ticker=A].lag_vs_sector_median", "value": -0.08}
+
+
 def _session_with(tmp_path, calls, evidence_tools):
     s = AnalysisSession("q", db_path=tmp_path / "c.db")
     s.calls = calls
@@ -144,7 +148,8 @@ def test_committed_evidence_must_support_the_candidate(tmp_path):
                  "20d": {"n_complete": 20, "hit_rate_outperformed_peers": 0.48}}}})}
     ev = lambda path, value: {"tool": "run_backtest", "call_id": "C2", "path": path, "value": value, "args": {},
                               "meaning": ""}
-    s = _session_with(tmp_path, calls, ["rank_sector_relative_strength"])
+    s = _session_with(tmp_path, calls, [])
+    s.evidence["E1"] = LAG_A
     s.evidence["E2"] = ev("catchup_study.horizons.20d.hit_rate_outperformed_peers", 0.48)   # the observed mistake
     assert CU not in s.legal_actions()
     assert "COMMITTED_EVIDENCE_DOES_NOT_SUPPORT" in [f["rule"] for f in s.contradictions()["blocking"][CU]]
@@ -219,3 +224,50 @@ def test_a_candidate_needs_its_historical_verification_committed(tmp_path):
     s.evidence["E2"] = _ev("C4", "calculate_fundamental_change", "group_comparison.IMPROVING.abn_vs_xu100_5d.mean",
                            0.01)
     assert FU in s.legal_actions()
+
+
+# ----------------------------------------------------------------------------- the catch-up claim
+def _catchup_session(tmp_path, windows, lag_path, focus=None, bt_window=None):
+    calls = {"C1": call("C1", "rank_sector_relative_strength", {"windows": windows}),
+             "C2": call("C2", "run_backtest", {**catchup_bt(hit=0.6),
+                                               "spec": {"type": "sector_catchup",
+                                                        **({"window": bt_window} if bt_window else {})}})}
+    s = _session_with(tmp_path, calls, [])
+    if focus:
+        s.universe = {"tickers": focus, "sector_group": "X", "peers": ["A", "B"]}
+    s.evidence = {"E1": {**LAG_A, "path": lag_path},
+                  "E2": {"tool": "run_backtest", "call_id": "C2", "args": {}, "meaning": "",
+                         "path": "catchup_study.horizons.10d.hit_rate_outperformed_peers", "value": 0.6}}
+    return s
+
+
+def _w(strong, laggard):
+    return {"sector_strong": strong, "peers": [{"ticker": "A", "is_laggard": laggard}, {"ticker": "B", "is_laggard": False}]}
+
+
+def _rules(s):
+    return [f["rule"] for f in s.contradictions()["blocking"].get(CU, [])]
+
+
+def test_catch_up_is_judged_on_the_committed_window(tmp_path):
+    """Observed: a laggard in the 60-day window let the candidate pass for a 20-day question. The claim is the
+    window of the committed lag: there the sector must be strong and the stock a laggard."""
+    windows = {"20d": _w(False, True), "60d": _w(True, True)}
+    s = _catchup_session(tmp_path, windows, "windows.20d.peers[ticker=A].lag_vs_sector_median")
+    assert CU not in s.legal_actions() and "CATCHUP_SITUATION_NOT_COMMITTED" in _rules(s)
+    s = _catchup_session(tmp_path, windows, "windows.60d.peers[ticker=A].lag_vs_sector_median", bt_window=60)
+    assert CU in s.legal_actions()
+
+
+def test_catch_up_stock_must_be_a_stock_of_the_analysis(tmp_path):
+    windows = {"20d": _w(True, True)}
+    s = _catchup_session(tmp_path, windows, "windows.20d.peers[ticker=A].lag_vs_sector_median", focus=["B"])
+    assert CU not in s.legal_actions() and "CATCHUP_SITUATION_NOT_COMMITTED" in _rules(s)
+    s = _catchup_session(tmp_path, windows, "windows.20d.peers[ticker=A].lag_vs_sector_median", focus=["A", "B"])
+    assert CU in s.legal_actions()
+
+
+def test_catch_up_backtest_must_test_the_committed_window(tmp_path):
+    windows = {"20d": _w(True, True)}
+    s = _catchup_session(tmp_path, windows, "windows.20d.peers[ticker=A].lag_vs_sector_median", bt_window=60)
+    assert CU not in s.legal_actions() and "CATCHUP_WINDOW_MISMATCH" in _rules(s)

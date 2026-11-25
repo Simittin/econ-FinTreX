@@ -15,6 +15,11 @@ STATES = [
     "RUN_BACKTEST", "RISK_GATE", "GENERATE_EXPLANATION", "HUMAN_REVIEW", "LOG_AND_CLOSE",
 ]
 
+# The exit from the closed list of sectors in select_universe: the sector the question asks about is not in the
+# study universe (config/universe.csv). A closed list without it forced the model to pick an unrelated sector
+# (observed for 'Turizm sektörü').
+NOT_IN_UNIVERSE = "NOT_IN_STUDY_UNIVERSE"
+
 # Each state exposes only these MCP tools (doc section 23).
 STATE_TOOLS = {
     "START": [],
@@ -113,7 +118,9 @@ class HarnessConfig:
     human_review: bool = True
     max_conclusion_attempts: int = 3
     max_evidence_chars: int = 600
-    max_evidence_items: int = 6      # a conclusion rests on a few committed values (observed: 21 commits, ~20 turns)
+    # a conclusion rests on a bounded set of committed values: unbounded, a model committed 21 values in ~20 turns;
+    # 6 was too few for a comparison question (sample question 3 needs ~12 numbers: counts and rates of 3 groups)
+    max_evidence_items: int = 12
     max_focus_tickers: int = 30      # the study universe has 30 core stocks
     # Runner (agent.run_agent): when the runner moves on by itself; none of these relaxes a harness rule.
     calls_per_state: int = 3         # successful tool calls in a state before moving on (grows with tickers)
@@ -123,6 +130,9 @@ class HarnessConfig:
     reason_chars: int = 200
     explanation_chars: int = 1500
     paths_char_budget: int = 7500    # observed: ~6.6k tokens of PATHS overflowed the 8k context
+    last_output_chars: int = 3500    # the last tool output shown in full up to this length
+    recent_steps: int = 6            # recent step codes shown, so the model sees its own loop
+    tool_doc_chars: int = 700        # one function's description in the catalogue
 
     @property
     def text_limits(self) -> dict[str, int]:

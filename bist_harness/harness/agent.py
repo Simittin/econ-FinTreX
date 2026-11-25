@@ -24,9 +24,11 @@ import urllib.request
 from pathlib import Path
 
 from .. import config, tools
+from . import evidence as E
 from ..tools import ENVELOPE_KEYS, NOISE_KEYS, PREVIEW_LINES, RESULT_FIELDS
 from .session import AnalysisSession
-from .states import ACTIONS, DEFAULT_DB, NOT_EVIDENCE_TOOLS, STATES, HarnessConfig
+from .states import (ACTIONS, DEFAULT_DB, NOT_EVIDENCE_TOOLS, NOT_IN_UNIVERSE, STATE_TOOLS, STATES,
+                     HarnessConfig)
 
 
 ROLES = {
@@ -65,8 +67,12 @@ ACTION_DOCS = {
                "(`reason` required when skipping). Mandatory states cannot be skipped. From BUILD_EVIDENCE.."
                "RUN_BACKTEST you may go back to an analysis state.",
     "select_universe": "Choose the focus `tickers` (list) and/or a `sector`. `end` = the date the question asks about "
-                       f"(YYYY-MM-DD, at most {config.AS_OF}). Leave `start` empty: statistics and backtests need the "
-                       "full history (a '20-day window' is a tool parameter, not the analysis period). Call it once.",
+                       f"(YYYY-MM-DD, at most {config.AS_OF}). When the question's date can be read in several ways, "
+                       "`end` lists them: the date itself if the question asks AS OF it, the data end if it asks about "
+                       "the period SINCE it. Leave `start` empty: statistics and backtests need the full history (a "
+                       "'20-day window' is a tool parameter, not the analysis period). A question about stocks needs "
+                       f"no sector. Only if the question asks about a SECTOR that is not in the list: "
+                       f"sector='{NOT_IN_UNIVERSE}'. Call it once.",
     "plan_analysis": "Plan the analysis once, right after select_universe: `states` = ONLY the optional analysis "
                      "states this question needs; the others are skipped. CALCULATE_TECHNICALS: indicator values "
                      "and support/resistance on a date. RUN_SECTOR_RELATIVE_ANALYSIS: sector lag and ranking. "
@@ -109,9 +115,9 @@ def _field_schemas() -> dict:
     technical = {"tickers": {"type": "array", "items": {"type": "string"}},
                  "event": {"type": "string", "enum": ch["event"]},
                  "condition": {"type": "string", "enum": ch["condition"]},
-                 "hold": {"type": "integer"}, "episodes_only": {"type": "boolean"},
+                 "hold": {"type": "integer", "minimum": 1}, "episodes_only": {"type": "boolean"},
                  "variant": {"type": "string", "enum": VARIANTS}}
-    return {**technical, "sector": {"type": "string", "enum": ch["sector"]}, "window": {"type": "integer"},
+    return {**technical, "sector": {"type": "string", "enum": ch["sector"]}, "window": {"type": "integer", "minimum": 1},
             "lag_threshold": {"type": "number"}, "require_strong_sector": {"type": "boolean"},
             "only_worst": {"type": "boolean"}, "episode_gap": {"type": "integer"}, "ticker": {"type": "string"},
             "pattern": pattern_schema(weekday_only=True),
@@ -135,7 +141,8 @@ def strategy_schema() -> dict:
     return {"anyOf": alts}
 
 
-def function_schema(name: str, fn, description: str, enforce: bool = True, choices: dict | None = None) -> dict:
+def function_schema(name: str, fn, description: str, enforce: bool = True, choices: dict | None = None,
+                    doc_chars: int = HarnessConfig.tool_doc_chars) -> dict:
     """JSON schema of one callable. With `enforce` (harness configurations C-E) every closed set is part of the
     schema: the harness's own (`advance.to`, `conclude.action`, plan states) and every tool parameter listed in
     `choices` (tools.param_choices: sectors, events, conditions, metrics, index, fx). Observed without it:
@@ -163,7 +170,7 @@ def function_schema(name: str, fn, description: str, enforce: bool = True, choic
             props[p.name] = {"type": "array", "items": {"type": "string", "enum": PLANNABLE}}
         if p.default is inspect.Parameter.empty:
             required.append(p.name)
-    return {"type": "function", "function": {"name": name, "description": description[:1500],
+    return {"type": "function", "function": {"name": name, "description": " ".join(description.split())[:doc_chars],
                                              "parameters": {"type": "object", "properties": props,
                                                             "required": required}}}
 
@@ -174,11 +181,11 @@ def offered_functions(s: AnalysisSession) -> list[dict]:
     # (observed: get_stock_history / get_index_history repeated 4 times in LOAD_MARKET_DATA)
     skip = s.repeated_here() if enforce else set()
     choices = tools.param_choices((s.universe or {}).get("tickers")) if enforce else None
-    out = [function_schema(n, tools.REGISTRY[n], tools.REGISTRY[n].__doc__ or n, enforce, choices)
+    out = [function_schema(n, tools.REGISTRY[n], tools.REGISTRY[n].__doc__ or n, enforce, choices, s.cfg.tool_doc_chars)
            for n in s.allowed_tools() if n not in skip]
     for a in s.allowed_actions():
         if a in ACTION_DOCS:
-            f = function_schema(a, getattr(s, a), ACTION_DOCS[a], enforce, choices)
+            f = function_schema(a, getattr(s, a), ACTION_DOCS[a], enforce, choices, s.cfg.tool_doc_chars)
             if a == "conclude" and enforce:
                 # only the actions that can pass the deterministic rules now (gate, candidate evidence)
                 f["function"]["parameters"]["properties"]["action"]["enum"] = s.legal_actions()
@@ -186,6 +193,15 @@ def offered_functions(s: AnalysisSession) -> list[dict]:
                 # only reachable states: the plan, the next mandatory state, allowed backward moves; never the
                 # current state (observed: 8 calls of advance(to=<current state>) in one run)
                 f["function"]["parameters"]["properties"]["to"]["enum"] = s.legal_advance_targets()
+            if a == "select_universe" and enforce:
+                # the closed sector list with its exit: the question's sector may not be in the study universe
+                sec = f["function"]["parameters"]["properties"]["sector"]
+                sec["enum"] = [*sec["enum"], NOT_IN_UNIVERSE]
+            if a == "select_universe" and enforce and len(s.date_readings) > 1:
+                # the readings of the question's date ('as of' / 'since', day / month order): the model chooses
+                f["function"]["parameters"]["properties"]["end"] = {"type": "string", "enum": s.date_readings}
+                f["function"]["parameters"]["required"] = sorted(set(f["function"]["parameters"]["required"])
+                                                                 | {"end"})
             if a == "commit_evidence" and enforce:
                 # only (call, path) pairs that exist: one alternative per call with that call's listed paths
                 # (qwen2.5:7b invented 'lag_vs_xu100' 8 times although the error listed the real fields)
@@ -243,31 +259,117 @@ def function_catalogue(functions: list[dict]) -> str:
         fn = f["function"]
         props, req = fn["parameters"]["properties"], set(fn["parameters"].get("required", []))
         sig = ", ".join(f"{p}{'' if p in req else '?'}" for p in props)
-        desc = " ".join(fn["description"].split())
-        lines.append(f"- {fn['name']}({sig}): {desc[:700]}")
+        lines.append(f"- {fn['name']}({sig}): {fn['description']}")
     return "\n".join(lines)
 
 
 # ----------------------------------------------------------------------------- what the model sees
 
 
-def path_preview(output: dict, limit: int = 45, tool: str | None = None) -> list[str]:
-    """'path = value' lines of a tool output: the tool's result fields first (RESULT_FIELDS), then shallow
-    (summary) paths, so the model copies a path instead of guessing one."""
-    lines: list[str] = []
+# Upper bound of lines walked in one tool output before selection (a safety bound on very large outputs, not
+# a visibility rule: what is shown is chosen by path_preview's ranking and the PATHS budget).
+_WALK_LIMIT = 2000
+
+
+def preview_focus(args: dict, question: str = "", named=()) -> dict:
+    """What a call asked for, read from its own arguments (windows, hold, horizons, conditions, metrics,
+    tickers), and what the question asks for (its numbers and the stocks it names). path_preview shows the
+    values about these first. Observed: for 'son 20 işlem günü' the 5- and 10-day values were shown and the
+    20-day lag and hit rate were cut by the line limit, because the order did not depend on the question."""
+    nums, names = set(), set()
+
+    def walk(x):
+        if isinstance(x, bool) or x is None:
+            return
+        if isinstance(x, int):
+            nums.add(x)
+        elif isinstance(x, str):
+            if not E._dates_in(x):
+                names.add(x.replace(" ", "").upper())
+        elif isinstance(x, dict):
+            for v in x.values():
+                walk(v)
+        elif isinstance(x, (list, tuple)):
+            for v in x:
+                walk(v)
+    walk(args or {})
+    q_nums = set()
+    for tok in E._tokens(question or ""):
+        for v in E._readings(tok):
+            if v == int(v):
+                q_nums.add(int(v))
+    return {"arg_numbers": nums, "arg_names": names, "question_numbers": q_nums,
+            "question_names": {str(t).upper() for t in named}}
+
+
+def _segments(path: str) -> tuple[set[int], set[str], set[str]]:
+    """(day horizons, key names, selector values) of an evidence path, upper case without spaces."""
+    days, keys, sels = set(), set(), set()
+    for raw_key, raw_sel in E._SEG.findall(path):
+        key, sel = raw_key.strip(), raw_sel.strip()
+        if key:
+            keys.add(key.replace(" ", "").upper())
+            days |= {int(d) for d in E.DAY_HORIZON.findall(key)}
+        elif "=" in sel:
+            sels.add(sel.split("=", 1)[1].strip().strip("'\"").replace(" ", "").upper())
+    return days, keys, sels
+
+
+def _relevance(path: str, focus: dict | None) -> int:
+    """3 = about what the call asked for (its window, horizon, condition, metric, stock), 2 = about a stock the
+    question names, 1 = neutral, 0 = about a horizon or window that neither the call nor the question names
+    (e.g. 60d when they name 5, 10 and 20 days). A number of the question only keeps its horizon from being
+    demoted: it does not outrank fields without a horizon (an earnings label, a margin change)."""
+    if not focus:
+        return 1
+    days, keys, sels = _segments(path)
+    asked_days = focus["arg_numbers"] | focus["question_numbers"]
+    if days and asked_days and not days & asked_days:
+        return 0
+    if days & focus["arg_numbers"] or (keys | sels) & focus["arg_names"]:
+        return 3
+    if sels & focus["question_names"]:
+        return 2
+    return 1
+
+
+def _discriminating(focus: dict | None, paths: list[str]) -> dict | None:
+    """A name selects something only if it does not cover every item: when the call's ticker list (or the
+    question) names all peers, naming them ranks none of them first."""
+    if not focus:
+        return focus
+    sels = set().union(*(_segments(p)[2] for p in paths)) if paths else set()
+    out = dict(focus)
+    for k in ("arg_names", "question_names"):
+        if sels and sels <= focus[k] | {s for s in sels if not s.isalpha()}:
+            out[k] = focus[k] - sels
+    return out
+
+
+def path_preview(output: dict, limit: int = 45, tool: str | None = None, focus: dict | None = None) -> list[str]:
+    """'path = value' lines of a tool output, best first: the tool's result fields (RESULT_FIELDS) before other
+    paths; among them, values about what the call and the question ask for (focus, see preview_focus) first;
+    then a round robin over the result fields. Every row of a table and every item of a list is considered
+    (observed: only the last 4 of 11 TUPRS quarters could ever be shown); the row key, which the path already
+    carries ('changes[period=2026/Q2].period'), is not repeated as a line."""
+    lines: list[tuple[int, str]] = []
 
     def walk(x, p, depth):
-        if len(lines) >= 600 or depth > 5:
+        if len(lines) >= _WALK_LIMIT or depth > 5:
             return
         if isinstance(x, dict) and any(k in NOISE_KEYS for k in x) and p:
             x = {k: v for k, v in x.items() if k not in NOISE_KEYS}
         if isinstance(x, dict) and set(x) == {"columns", "rows"}:
-            rows = x["rows"]
             key = x["columns"][0]
-            # newest row first: when the line limit cuts the preview, the oldest rows go, never the latest
-            # (observed: the 10-line limit showed only EREGL 2025/Q3 and hid the latest quarter 2026/Q2)
-            for r in reversed(rows[-4:]):
-                walk(dict(zip(x["columns"], r, strict=False)), f"{p}[{key}={r[0]}]", depth + 1)
+            # a table ordered by time (quarters, dates) is shown newest first: when the limit cuts, the oldest
+            # rows go, never the latest (observed: only EREGL 2025/Q3 shown, 2026/Q2 hidden). Any other table is
+            # shown in the tool's own order (support/resistance levels come strongest first; reversing it showed
+            # the weakest, farthest level)
+            timed = all(isinstance(r[0], str) and (E._PERIOD.fullmatch(r[0]) or E._ISO.match(r[0]))
+                        for r in x["rows"]) and x["rows"]
+            for r in (reversed(x["rows"]) if timed else x["rows"]):
+                row = {c: v for c, v in zip(x["columns"], r, strict=False) if c != key}
+                walk(row, f"{p}[{key}={r[0]}]", depth + 1)
             return
         if isinstance(x, dict):
             for k, v in x.items():
@@ -278,8 +380,11 @@ def path_preview(output: dict, limit: int = 45, tool: str | None = None) -> list
         if isinstance(x, list):
             if x and all(isinstance(i, dict) for i in x):
                 key = next((k for k in ("ticker", "period", "variant", "day", "start", "eid") if k in x[0]), None)
-                for i, item in enumerate(x[:6]):
-                    walk(item, f"{p}[{key}={item[key]}]" if key else f"{p}[{i}]", depth + 1)
+                for i, item in enumerate(x):
+                    if key:
+                        walk({k: v for k, v in item.items() if k != key}, f"{p}[{key}={item[key]}]", depth + 1)
+                    else:
+                        walk(item, f"{p}[{i}]", depth + 1)
             elif len(x) <= 8:
                 lines.append((depth, f"{p} = {json.dumps(x, ensure_ascii=False)}"))
             return
@@ -287,25 +392,24 @@ def path_preview(output: dict, limit: int = 45, tool: str | None = None) -> list
 
     walk(output, "", 0)
     patterns = [re.compile(p) for p in RESULT_FIELDS.get(tool, [])]
+    focus = _discriminating(focus, [ln.split(" = ", 1)[0] for _, ln in lines])
 
-    # Round robin over the result fields: the k-th line of every field before the (k+1)-th of any field, so a
-    # field with many lines (4 windows x peers, 5 variants) can never crowd another field out of the limit
-    # (observed: scenarios.base, peer lags and the latest quarter were hidden; tests/test_visibility.py).
-    hits, seen = [], {}
-    for i in range(len(lines)):
-        path = lines[i][1].split(" = ", 1)[0]
+    # Round robin over the result fields within a relevance level: the k-th line of every field before the
+    # (k+1)-th of any field, so a field with many lines (4 windows x peers, 5 variants) can never crowd another
+    # field out of the limit (observed: scenarios.base, peer lags and the latest quarter were hidden;
+    # tests/test_visibility.py).
+    keys, seen = [], {}
+    for i, (depth, line) in enumerate(lines):
+        path = line.split(" = ", 1)[0]
         hit = next((k for k, pat in enumerate(patterns) if pat.search(path)), len(patterns))
-        nth = seen.get(hit, 0)
-        seen[hit] = nth + 1
-        hits.append((hit, nth))
-
-    def rank(i):
-        hit, nth = hits[i]
+        rel = _relevance(path, focus)
+        nth = seen.get((rel, hit), 0)
+        seen[(rel, hit)] = nth + 1
         if hit == len(patterns):                                     # not a result field: after all of them
-            return 1, 0, 0, lines[i][0], i
-        return 0, nth, hit, 0, i
-
-    return [lines[i][1] for i in sorted(range(len(lines)), key=rank)[:limit]]
+            keys.append((1, -rel, 0, 0, depth, i))
+        else:
+            keys.append((0, -rel, nth, hit, 0, i))
+    return [lines[i][1] for i in sorted(range(len(lines)), key=lambda i: keys[i])[:limit]]
 
 
 def _args_brief(args: dict) -> str:
@@ -322,9 +426,13 @@ def listed_calls(s: AnalysisSession) -> list[tuple[dict, list[str] | None]]:
     out, used = [], 0
     calls = [c for c in s.calls.values() if c["status"] == "ok" and c["tool"] not in NOT_EVIDENCE_TOOLS
              and c["output"].get("status") != "NOT_AVAILABLE"]
-    calls.sort(key=lambda c: (-PREVIEW_LINES.get(c["tool"], 6), -int(c["call_id"][1:])))
+    # analysis results before plain price summaries (the tools of LOAD_MARKET_DATA), newest first
+    data_tools = set(STATE_TOOLS["LOAD_MARKET_DATA"])
+    calls.sort(key=lambda c: (c["tool"] in data_tools, -int(c["call_id"][1:])))
+    named = s.named["in_universe"]
     for c in calls:
-        lines = path_preview(c["output"], PREVIEW_LINES.get(c["tool"], 6), c["tool"])
+        lines = path_preview(c["output"], PREVIEW_LINES.get(c["tool"], 6), c["tool"],
+                             preview_focus(c["args"], s.question, named))
         size = sum(len(ln) + 40 for ln in lines)
         if used + size > s.cfg.paths_char_budget:
             out.append((c, None))
@@ -389,10 +497,11 @@ def user_message(s: AnalysisSession, last: dict | None, recent: list[str], nudge
                  last.get(k) not in (None, "", [])}
         if "output" in last:
             out = json.dumps(last["output"], ensure_ascii=False, default=str)
-            shown["output"] = out[:3500] + (" ...(truncated)" if len(out) > 3500 else "")
+            n = s.cfg.last_output_chars
+            shown["output"] = out[:n] + (" ...(truncated)" if len(out) > n else "")
         parts += ["LAST RESULT:", json.dumps(shown, ensure_ascii=False, default=str)]
     if recent:
-        parts += ["RECENT STEPS:", "; ".join(recent[-6:])]
+        parts += ["RECENT STEPS:", "; ".join(recent[-s.cfg.recent_steps:])]
     if nudge:
         parts.append(f"NOTE: {nudge}")
     parts.append(f"NEXT STEP: {obs['next']}")
@@ -512,7 +621,9 @@ def run_agent(question: str, client, preset: str = "E", db_path=None, max_steps:
                 "offered": [f["function"]["name"] for f in functions], "seconds": reply.get("seconds"),
                 "model_reply": {"content": reply.get("content", ""), "calls": reply.get("calls", [])}}
         budget = max(s.cfg.calls_per_state, len((s.universe or {}).get("tickers", [])) + 1)
-        made = sum(1 for c in s.calls.values() if c["state"] == s.state and c["status"] == "ok")
+        # calls of THIS visit: a state entered again by going back gets its own budget (observed: the earlier
+        # visit's calls filled the budget, so the call the model went back for was never run)
+        made = len(s.tools_this_visit())
         if name in tools.REGISTRY and made >= budget and s.cfg.enforce_states and s._exit_problem() is None:
             # call budget of this state reached and its requirements are met: the model's call is NOT run; the
             # runner moves on. Recorded with the state the input was built for, never as a training target.
