@@ -171,3 +171,16 @@ def test_an_as_of_question_or_no_date_leaves_the_start_free(tmp_path):
     assert s.call_tool("get_stock_history", {"ticker": "AKBNK", "start": "2024-10-01"})["code"] == "OK"
     n = _in(tmp_path, "THYAO son 20 günde geride mi?", "LOAD_MARKET_DATA", tickers=["THYAO"])
     assert n.tool_dates is None
+
+
+def test_numbers_of_a_shown_warning_may_be_quoted():
+    """Observed: 'fewer than 10 trades in folds starting 2025-08-12', quoted from a warning the model was shown
+    under its call, was refused as an unsupported number."""
+    ev = {"E1": {"value": -0.07, "path": "scenarios.base.cumulative_return", "args": {}}}
+    notes = {"E1": ["walk_forward: fewer than 10 trades in folds starting ['2025-08-12']"]}
+
+    def sup(t):
+        return E.number_supported(t, [-0.07, 10])
+    ok = "Getiri %-7 oldu (E1); dilimlerde 10'dan az işlem var (E1)."
+    assert E.check_citations(ok, ev, "q", sup, notes) == []
+    assert E.check_citations(ok, ev, "q", sup, {}) != []

@@ -357,12 +357,22 @@ def number_supported(token: str, allowed: list[float]) -> bool:
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+|\n+")
 
 
-def check_citations(text: str, evidence: dict, question: str, supported_somewhere) -> list[str]:
+def check_citations(text: str, evidence: dict, question: str, supported_somewhere,
+                    notes: dict[str, list[str]] | None = None) -> list[str]:
     """A sentence that cites evidence states numbers OF that evidence: each of its numbers must be a value, a
     call argument or a path day count of an item cited in the same sentence. A sentence without a citation may
     only repeat numbers of the question. Observed: 'dokunuş sayısı 5'tir (E9)' with E9 = 4 passed, because 5
     was the value of another item (and a number of the question). Numbers supported by no evidence at all are
-    reported by check_explanation (UNSUPPORTED_NUMBER); `supported_somewhere(token)` tells them apart."""
+    reported by check_explanation (UNSUPPORTED_NUMBER); `supported_somewhere(token)` tells them apart.
+    notes = {eid: warnings and result notes of the call behind that item}: shown to the model, they may be
+    quoted (observed: 'fewer than 10 trades in folds starting 2025-08-12', quoted from a shown warning, was
+    refused): in a sentence citing an item of that call, or in a sentence without a citation."""
+    notes = notes or {}
+
+    def note_numbers(eids):
+        nn, nd, nt = [], set(), []
+        collect([t for e in eids for t in notes.get(e, [])], nn, nd, nt)
+        return nn
     q_nums, q_dates, q_texts = [], set(), []
     collect(question, q_nums, q_dates, q_texts)
     problems = []
@@ -375,9 +385,12 @@ def check_citations(text: str, evidence: dict, question: str, supported_somewher
         collect([[evidence[c]["value"], evidence[c]["path"], evidence[c].get("args", {})] for c in cited],
                 nums, dates, texts)
         days = {d for c in cited for d in path_day_counts(evidence[c]["path"])}
+        note_nums = note_numbers(cited or list(notes))
         for tok in toks:
             if not supported_somewhere(tok) and not number_supported(tok, q_nums):
                 continue                                          # reported as UNSUPPORTED_NUMBER
+            if number_supported(tok, note_nums):
+                continue                                          # quoted from a warning or note
             if cited and ((re.fullmatch(r"\d+", tok) and int(tok) in days) or number_supported(tok, nums)):
                 continue
             if not cited and number_supported(tok, q_nums):

@@ -520,6 +520,49 @@ NOISE_KEYS = {"money", "execution", "spec", "trades_sample", "members", "sources
 # listed under their call in PATHS and again when the explanation is written (observed: the warnings were at the
 # end of a long output and cut, so 'olay sayısı az' and the out-of-sample sample size never reached the model).
 NOTE_SUFFIX = "_note"
+
+
+def note_texts(output: dict) -> list[tuple[str, str]]:
+    """(where, text) of every warning (at any depth) and result note of a tool output, in full."""
+    found: list[tuple[str, str]] = []
+
+    def walk(x, p):
+        if isinstance(x, dict):
+            for k, v in x.items():
+                where = f"{p}.{k}" if p else str(k)
+                if k == "warnings" and isinstance(v, list):
+                    found.extend((p, str(w)) for w in v)
+                elif k.endswith(NOTE_SUFFIX) and isinstance(v, str):
+                    found.append((p, f"{k}: {v}"))
+                else:
+                    walk(v, where)
+        elif isinstance(x, list):
+            for v in x:
+                walk(v, p)
+    walk(output, "")
+    return found
+
+
+def output_notes(output: dict, limit: int = 8, chars: int = 320) -> list[str]:
+    """Warnings (at any depth, with where they come from) and result notes of a tool output; a warning code that
+    repeats is listed once with its count ('OUTLIER_DOMINATES x5: ...')."""
+    found = note_texts(output)
+    # group by the warning code ('SMALL_SAMPLE: only 5 ...'), keeping WHERE each one comes from: two conditions
+    # with few events are two facts the explanation needs (observed: grouped to one line, the second was lost)
+    groups: dict[str, list[str]] = {}
+    for where, text in dict.fromkeys(found):
+        code, _, detail = text.partition(":")
+        groups.setdefault(code.strip(), []).append(f"{where}: {detail.strip()}" if where else detail.strip())
+    out = []
+    for code, items in groups.items():
+        if not any(items):
+            out.append(code[:chars])
+            continue
+        shown = "; ".join(items[:3]) + ("; ..." if len(items) > 3 else "")
+        out.append((f"{code}: {shown}" if len(items) == 1 else f"{code} x{len(items)}: {shown}")[:chars])
+    return out[:limit]
+
+
 # Envelope keys of every tool output (tools._wrap), not results.
 ENVELOPE_KEYS = {"tool", "inputs", "as_of", "warnings"}
 

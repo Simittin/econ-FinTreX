@@ -146,8 +146,12 @@ def test_a_sector_outside_the_universe_has_an_explicit_exit(tmp_path):
 
 def test_the_exit_is_refused_when_the_question_names_a_universe_sector(tmp_path):
     from bist_harness.harness.states import NOT_IN_UNIVERSE
+    from bist_harness.harness.agent import offered_functions
     s = AnalysisSession("Perakende sektöründe geride kalan hisse var mı?", db_path=tmp_path / "p.db")
     s.step("advance")
+    fns = {f["function"]["name"]: f for f in offered_functions(s)}
+    # not even offered: refused but offered, qwen2.5:7b repeated the identical call until the abort
+    assert NOT_IN_UNIVERSE not in fns["select_universe"]["function"]["parameters"]["properties"]["sector"]["enum"]
     r = s.step("select_universe", {"sector": NOT_IN_UNIVERSE})
     assert r["code"] == "BAD_ARGUMENTS" and "Perakende" in r["detail"] and s.universe is None and not s.blocked
 

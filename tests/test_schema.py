@@ -78,7 +78,8 @@ def test_offered_schemas_carry_every_closed_set(tmp_path):
                 if p in ch:
                     enum = spec.get("enum") or spec.get("items", {}).get("enum")
                     # select_universe adds the one exit of the sector list (states.NOT_IN_UNIVERSE)
-                    extra = [NOT_IN_UNIVERSE] if (f["function"]["name"], p) == ("select_universe", "sector") else []
+                    extra = [NOT_IN_UNIVERSE] if (f["function"]["name"], p) == ("select_universe", "sector") \
+                        and s.sector_exit_refusal() is None else []
                     assert enum == ch[p] + extra, (f["function"]["name"], p)
                     seen.add(p)
     assert seen == set(ch) - {"condition"}               # 'condition' lives inside the strategy schema

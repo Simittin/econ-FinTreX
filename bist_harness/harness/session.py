@@ -615,20 +615,10 @@ class AnalysisSession:
         group, members = None, []
         outside = sector == NOT_IN_UNIVERSE
         if outside:
-            # the model reads the question; the harness checks what it can read itself: a sector of the universe
-            # named in the question cannot be 'not in the universe'
-            from ..sector import sectors_named_in
-            # nor can a question that names a stock of the universe: it has an analysable subject (observed:
-            # for stock-only questions about ASELS and THYAO the model chose the exit, 'no sector in the list',
-            # and two answerable questions became ANALYSIS_UNSAFE)
-            named_sectors = sectors_named_in(self.question)
-            if named_sectors or self.named["in_universe"]:
-                what = (f"{named_sectors}, a sector of the study universe: choose it" if named_sectors else
-                        f"{self.named['in_universe']}, stocks of the study universe: give them as tickers (a "
-                        "question about stocks needs no sector)")
-                return self._result(False, "BAD_ARGUMENTS", f"the question names {what}; {NOT_IN_UNIVERSE} is "
-                                    "only for a question about a sector that is not in the list",
-                                    name="select_universe", args=args)
+            why = self.sector_exit_refusal()
+            if why:
+                return self._result(False, "BAD_ARGUMENTS", f"{why}; {NOT_IN_UNIVERSE} is only for a question "
+                                    "about a sector that is not in the list", name="select_universe", args=args)
         elif sector:
             try:
                 group, members = resolve_group(sector)
@@ -713,6 +703,21 @@ class AnalysisSession:
         if self.cfg.memory:
             res["past_cases"] = self.store.past_cases(focus, self.id)
         return res
+
+    def sector_exit_refusal(self) -> str | None:
+        """Why NOT_IN_UNIVERSE cannot be accepted for this question, or None. The model reads the question; the
+        harness checks what it can read itself: a question naming a sector or a stock of the study universe has
+        an analysable subject (observed: for stock-only questions the model chose the exit, and two answerable
+        questions became ANALYSIS_UNSAFE). The same rule decides whether the exit is OFFERED (agent): refused but
+        offered, the model repeated the identical call 8 times (temperature 0) until the session was aborted."""
+        from ..sector import sectors_named_in
+        named_sectors = sectors_named_in(self.question)
+        if named_sectors:
+            return f"the question names {named_sectors}, a sector of the study universe: choose it"
+        if self.named["in_universe"]:
+            return (f"the question names {self.named['in_universe']}, stocks of the study universe: give them as "
+                    "tickers (a question about stocks needs no sector)")
+        return None
 
     def _date_option(self, date_reading: str | None, end: str | None) -> str | None:
         """The chosen reading of the question's date. A caller that gives `end` instead (MCP, scripts): the
@@ -846,7 +851,14 @@ class AnalysisSession:
         nums, dates, texts = [], set(), []
         E.collect([[e["value"], e["path"], e["args"]] for e in self.evidence.values()], nums, dates, texts)
         E.collect([self.question, self.period or {}], nums, dates, texts)
+        # the warnings and notes of the evidence calls are shown to the model; what they say may be quoted
+        E.collect([t for ts in self._evidence_notes().values() for t in ts], nums, dates, texts)
         return nums, dates
+
+    def _evidence_notes(self) -> dict[str, list[str]]:
+        """{eid: full warning and note texts of the call behind that evidence item}."""
+        return {eid: [t for _, t in tools.note_texts(self.calls[e["call_id"]]["output"])]
+                for eid, e in self.evidence.items() if e.get("call_id") in self.calls}
 
     def _entity_support(self) -> list[str]:
         """Texts that can support naming a stock: evidence values and paths, the single subject of the calls
@@ -890,7 +902,7 @@ class AnalysisSession:
             days = {d for e in self.evidence.values() for d in E.path_day_counts(e["path"])}
             problems += E.check_citations(explanation or "", self.evidence, self.question,
                                           lambda t: E.number_supported(t, nums)
-                                          or (t.isdigit() and int(t) in days))
+                                          or (t.isdigit() and int(t) in days), self._evidence_notes())
             problems += E.check_entities(explanation or "", set(load_universe()["ticker"]), self._entity_support())
             if action in ACTIONS and action not in GATE_ALLOWED[self.gate]:
                 problems.append(f"GATE_FORBIDS: gate is {self.gate}; allowed actions: "

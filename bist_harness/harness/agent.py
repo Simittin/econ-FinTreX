@@ -25,7 +25,7 @@ from pathlib import Path
 
 from .. import config, tools
 from . import evidence as E
-from ..tools import ENVELOPE_KEYS, NOISE_KEYS, NOTE_SUFFIX, PREVIEW_LINES, RESULT_FIELDS
+from ..tools import ENVELOPE_KEYS, NOISE_KEYS, PREVIEW_LINES, RESULT_FIELDS, output_notes
 from .session import DATE_PARAMS, AnalysisSession
 from .states import (ACTIONS, DEFAULT_DB, NOT_EVIDENCE_TOOLS, NOT_IN_UNIVERSE, STATE_TOOLS, STATES,
                      HarnessConfig)
@@ -202,9 +202,10 @@ def offered_functions(s: AnalysisSession) -> list[dict]:
                 # current state (observed: 8 calls of advance(to=<current state>) in one run)
                 f["function"]["parameters"]["properties"]["to"]["enum"] = s.legal_advance_targets()
             if a == "select_universe" and enforce:
-                # the closed sector list with its exit: the question's sector may not be in the study universe
-                sec = f["function"]["parameters"]["properties"]["sector"]
-                sec["enum"] = [*sec["enum"], NOT_IN_UNIVERSE]
+                # the closed sector list with its exit, offered only when it can be accepted
+                if s.sector_exit_refusal() is None:
+                    sec = f["function"]["parameters"]["properties"]["sector"]
+                    sec["enum"] = [*sec["enum"], NOT_IN_UNIVERSE]
             if a == "select_universe" and enforce:
                 props = f["function"]["parameters"]["properties"]
                 if len(s.date_options) > 1:
@@ -424,41 +425,6 @@ def path_preview(output: dict, limit: int = 45, tool: str | None = None, focus: 
         else:
             keys.append((0, -rel, nth, hit, 0, i))
     return [lines[i][1] for i in sorted(range(len(lines)), key=lambda i: keys[i])[:limit]]
-
-
-def output_notes(output: dict, limit: int = 8, chars: int = 320) -> list[str]:
-    """Warnings (at any depth, with where they come from) and result notes of a tool output; a warning code that
-    repeats is listed once with its count ('OUTLIER_DOMINATES x5: ...')."""
-    found: list[tuple[str, str]] = []
-
-    def walk(x, p):
-        if isinstance(x, dict):
-            for k, v in x.items():
-                where = f"{p}.{k}" if p else str(k)
-                if k == "warnings" and isinstance(v, list):
-                    found.extend((p, str(w)) for w in v)
-                elif k.endswith(NOTE_SUFFIX) and isinstance(v, str):
-                    found.append((p, f"{k}: {v}"))
-                else:
-                    walk(v, where)
-        elif isinstance(x, list):
-            for v in x:
-                walk(v, p)
-    walk(output, "")
-    # group by the warning code ('SMALL_SAMPLE: only 5 ...'), keeping WHERE each one comes from: two conditions
-    # with few events are two facts the explanation needs (observed: grouped to one line, the second was lost)
-    groups: dict[str, list[str]] = {}
-    for where, text in dict.fromkeys(found):
-        code, _, detail = text.partition(":")
-        groups.setdefault(code.strip(), []).append(f"{where}: {detail.strip()}" if where else detail.strip())
-    out = []
-    for code, items in groups.items():
-        if not any(items):
-            out.append(code[:chars])
-            continue
-        shown = "; ".join(items[:3]) + ("; ..." if len(items) > 3 else "")
-        out.append((f"{code}: {shown}" if len(items) == 1 else f"{code} x{len(items)}: {shown}")[:chars])
-    return out[:limit]
 
 
 def _args_brief(args: dict) -> str:
