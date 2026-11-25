@@ -15,7 +15,8 @@ from bist_harness import tools
 from bist_harness.harness import AnalysisSession
 from bist_harness.harness.agent import ACTION_DOCS, offered_functions
 
-HARNESS_ENUMS = {"to", "action", "states", "call_id", "path"}        # filled from the session (agent.py)
+# filled from the session (agent.py); date_reading: the readings of the question's date (evidence.date_reading_options)
+HARNESS_ENUMS = {"to", "action", "states", "call_id", "path", "date_reading"}
 FREE_TEXT = {"explanation", "reason"}                                 # length-limited (HarnessConfig.text_limits)
 TICKERS = ["AKBNK", "EREGL"]                                          # a bank and an industrial company
 

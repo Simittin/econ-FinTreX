@@ -484,8 +484,8 @@ HIDDEN_FROM_MODEL = {"config_overrides": "indicator settings are fixed (indicato
 OPEN_PARAMS = {
     "ticker": "an unknown stock must reach the risk gate (ANALYSIS_UNSAFE), so it cannot be restricted",
     "tickers": "same as ticker",
-    "start": "date, format checked by the harness", "end": "date, format checked by the harness",
-    "date": "date, format checked by the harness",
+    # dates: closed to the question's dates when it names any (AnalysisSession.tool_dates), free otherwise
+    "start": "date", "end": "date", "date": "date",
     "in_sample_start": "date", "in_sample_end": "date", "out_sample_start": "date", "out_sample_end": "date",
     "metrics": "closed per company once a universe is selected (param_choices(tickers)); open before that",
     "windows": "trading-day lengths (integers)", "horizons": "trading-day lengths (integers)",
@@ -515,6 +515,11 @@ NOISE_KEYS = {"money", "execution", "spec", "trades_sample", "members", "sources
               "incomplete_dates", "episode_dates", "counting_rule", "success_rule", "rule", "notes", "change_rule",
               "causality_note", "units", "source", "interpretation_rule", "multiple_testing_note", "last_bars",
               "cost_assumptions_per_side", "improvement_rule", "growth_basis_note", "growth_basis", "peers_list"}
+# Text the model must READ but cannot commit as evidence: every warning (also nested, e.g. a condition with few
+# events) and the notes that qualify a result (keys ending in '_note': multiple testing, causality). They are
+# listed under their call in PATHS and again when the explanation is written (observed: the warnings were at the
+# end of a long output and cut, so 'olay sayısı az' and the out-of-sample sample size never reached the model).
+NOTE_SUFFIX = "_note"
 # Envelope keys of every tool output (tools._wrap), not results.
 ENVELOPE_KEYS = {"tool", "inputs", "as_of", "warnings"}
 
@@ -536,7 +541,9 @@ RESULT_FIELDS = {
                                r"^conditions\.[^.]+\.(success_rate_5d|n_complete)$",
                                r"^conditions\.ALL\.horizons\.\w+\.mean_reversal_strength$"],
     "test_weekday_pattern": [r"^verdict$", r"^periods\.\w+\.(p_outcome_given_condition|p_outcome_unconditional|"
-                             r"binomial_p_value|n_condition|cond_mean_hold_return)$", r"net_mean_after_costs\.base$",
+                             r"binomial_p_value|n_condition|cond_mean_hold_return|cond_median_hold_return|"
+                             r"uncond_mean_hold_return|uncond_median_hold_return)$", r"net_mean_after_costs\.base$",
+                             r"^significance_level_used$",
                              r"^periods\.\w+\.by_regime\.(stable_across_regimes|\w+\.(edge|p_outcome_given_condition|"
                              r"n_condition))$"],
     "calculate_fundamental_change": [r"^company_type$", r"^counts\.", r"^quarters\[.*\]\.label$",
@@ -544,6 +551,7 @@ RESULT_FIELDS = {
                                      r"^group_comparison\.\w+\.abn_vs_(xu100|peers)_\d+d\.mean$",
                                      r"^quarters\[.*\]\.abn_vs_(xu100|peers)_\d+d$",
                                      r"^fundamental_x_technical\.[^.]+\.abn_vs_xu100_\d+d\.mean$",
+                                     r"^quarters\[.*\]\.event_day$",       # incomplete horizons: a warning
                                      r"^quarters\[.*\]\.technical_state$"],
     "get_fundamental_metrics": [r"^company_type$", r"^quarters\["],
     "calculate_indicators": [r"^states\.", r"^price_vs\.", r"^values\.(rsi|close|kama|supertrend|bb_lower|bb_upper)$"],

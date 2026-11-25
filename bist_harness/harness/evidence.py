@@ -141,32 +141,64 @@ def _dates_in(text: str) -> list[str]:
     return list(dict.fromkeys(r for rd in date_mentions(text) for r in rd if r))
 
 
-def analysis_date_readings(question: str, as_of: str | None = None) -> list[str]:
-    """The dates the question can be asked at (its analysis date), one per reading of its dates.
+def date_reading_options(question: str, as_of: str | None = None) -> list[str]:
+    """The readings of the question's dates, as 'AS_OF <date>' or 'SINCE <date>'.
 
-    * Two or more different dates (a period, in- and out-of-sample): the latest one at most `as_of`.
-    * One date: it is the date the question is asked at ('31.03.2025 itibarıyla', as of) OR the start of the
-      period it asks about ('01.01.2025'ten beri', since: then the analysis date is `as_of`). The words that tell
-      the two apart belong to the language of the question, so the harness does not guess: both readings are
-      offered and the model chooses (observed: 'since 01.01.2025' was read as 'as of', all later data refused).
+    * Two or more different dates (a period, in- and out-of-sample): 'AS_OF <the latest one at most as_of>'.
+    * One date: the question is asked AS OF that date ('31.03.2025 itibarıyla') or about the period SINCE that
+      date until the data end ('01.01.2025'ten beri'). The words that tell the two apart belong to the language
+      of the question, so the harness does not guess: both readings are offered and the model chooses the ROLE
+      of the date; end and start follow from it (observed: offered two dates, qwen2.5:7b took the date written
+      in a 'since' question as the end twice and analysed the year before it).
     * A question written with slashes is read in both day/month orders, each applied to the whole question.
     No date: []. A reading after `as_of` is kept: choosing it makes the question one about the future."""
     as_of = as_of or config.AS_OF
     mentions = date_mentions(question)
-    out = set()
+    out = []
     for k in (0, 1):                                          # day-first, month-first
         rs = [rd[k] for rd in mentions]
         if not rs or None in rs:
             continue                                          # not a valid reading of this question
-        distinct = set(rs)
+        distinct = sorted(set(rs))
         if len(distinct) == 1:
-            d = rs[0]
-            out |= {d, as_of} if d <= as_of else {d}
+            out.append(f"AS_OF {distinct[0]}")
+            if distinct[0] < as_of:
+                out.append(f"SINCE {distinct[0]}")
         else:
             past = [r for r in distinct if r <= as_of]
             if past:
-                out.add(max(past))
+                out.append(f"AS_OF {max(past)}")
+    return list(dict.fromkeys(out))
+
+
+def question_dates(question: str, as_of: str | None = None) -> list[str]:
+    """The dates a tool call may use for this question: every reading of its day-precise dates and, for a year
+    written alone ('2025 yılında', '2024-2025 döneminde'), the first and last day of that year; nothing after
+    `as_of`. Empty when the question names no date (then tool dates are free)."""
+    as_of = as_of or config.AS_OF
+    out = {d for d in _dates_in(question) if d <= as_of}
+    for y in re.findall(r"\b(20\d{2})\b", _strip(question)):
+        out |= {d for d in (f"{y}-01-01", min(f"{y}-12-31", as_of)) if d <= as_of}
     return sorted(out)
+
+
+def question_period_start(question: str, as_of: str | None = None) -> str | None:
+    """The start of the period the question names ('01.01.2024 – 10.09.2026': 2024-01-01; '2024-2025 döneminde':
+    2024-01-01): its earliest date, when it names at least two different dates. None for a single date (an 'as of'
+    date is an end; a 'since' date becomes the start when the model chooses that reading)."""
+    ds = question_dates(question, as_of)
+    return ds[0] if len(ds) >= 2 else None
+
+
+def reading_dates(option: str, as_of: str | None = None) -> tuple[str | None, str]:
+    """(start, end) of a reading: 'AS_OF d' -> (None, d); 'SINCE d' -> (d, as_of)."""
+    role, d = option.split()
+    return (d, as_of or config.AS_OF) if role == "SINCE" else (None, d)
+
+
+def analysis_date_readings(question: str, as_of: str | None = None) -> list[str]:
+    """The analysis dates of the readings (date_reading_options), sorted."""
+    return sorted({reading_dates(o, as_of)[1] for o in date_reading_options(question, as_of)})
 
 
 def future_mentions(text: str, as_of: str | None = None) -> list[str]:
@@ -320,6 +352,41 @@ def number_supported(token: str, allowed: list[float]) -> bool:
     return False
 
 
+
+
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+|\n+")
+
+
+def check_citations(text: str, evidence: dict, question: str, supported_somewhere) -> list[str]:
+    """A sentence that cites evidence states numbers OF that evidence: each of its numbers must be a value, a
+    call argument or a path day count of an item cited in the same sentence. A sentence without a citation may
+    only repeat numbers of the question. Observed: 'dokunuş sayısı 5'tir (E9)' with E9 = 4 passed, because 5
+    was the value of another item (and a number of the question). Numbers supported by no evidence at all are
+    reported by check_explanation (UNSUPPORTED_NUMBER); `supported_somewhere(token)` tells them apart."""
+    q_nums, q_dates, q_texts = [], set(), []
+    collect(question, q_nums, q_dates, q_texts)
+    problems = []
+    for sent in _SENTENCE_END.split(text):
+        toks = [t for t in _tokens(sent + " ") if not _YEAR.match(t)]
+        if not toks:
+            continue
+        cited = [c for c in dict.fromkeys(re.findall(r"\bE\d+\b", sent)) if c in evidence]
+        nums, dates, texts = [], set(), []
+        collect([[evidence[c]["value"], evidence[c]["path"], evidence[c].get("args", {})] for c in cited],
+                nums, dates, texts)
+        days = {d for c in cited for d in path_day_counts(evidence[c]["path"])}
+        for tok in toks:
+            if not supported_somewhere(tok) and not number_supported(tok, q_nums):
+                continue                                          # reported as UNSUPPORTED_NUMBER
+            if cited and ((re.fullmatch(r"\d+", tok) and int(tok) in days) or number_supported(tok, nums)):
+                continue
+            if not cited and number_supported(tok, q_nums):
+                continue                                          # a sentence repeating the question
+            where = f"the evidence cited in this sentence ({', '.join(cited)})" if cited else \
+                "this sentence, which cites no evidence"
+            problems.append(f"CITATION_MISMATCH: {tok} is not a value of {where}; cite the evidence the number "
+                            f"comes from in the same sentence: '{sent.strip()[:80]}'")
+    return problems
 
 
 def check_entities(text: str, known: set[str], support_texts: list[str]) -> list[str]:

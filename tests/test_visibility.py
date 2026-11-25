@@ -151,3 +151,39 @@ def test_a_table_not_ordered_by_time_keeps_the_tools_order():
     shown = _shown("find_support_resistance", {"ticker": "ASELS"})
     assert shown[0] == f"levels[level={first}].type"
     assert f"levels[level={first}].distance_pct" in shown and f"levels[level={first}].strength" in shown
+
+
+# ----------------------------------------------------------------------------- warnings and notes reach the model
+def test_what_the_sample_questions_expect_is_shown():
+    """Sample question 2 expects the median and the unconditional return, question 4 the KAP disclosure day."""
+    shown = _shown("test_weekday_pattern", {"ticker": "THYAO", "pattern": "MON_TUE_WED_DOWN_THU_FRI_UP",
+                                            "in_sample_start": "2024-01-01", "in_sample_end": "2025-12-31",
+                                            "out_sample_start": "2026-01-01", "out_sample_end": "2026-09-10"})
+    for f in ("cond_median_hold_return", "uncond_mean_hold_return"):
+        assert any(p.endswith(f) for p in shown), f
+    shown = _shown("calculate_fundamental_change", {"ticker": "TUPRS", "start": "2024-01-01"})
+    assert any(p.endswith(".event_day") for p in shown)
+
+
+def test_warnings_and_result_notes_are_read_with_where_they_come_from():
+    """Observed: the warnings were at the end of long outputs and cut; two small conditions collapsed into one."""
+    from bist_harness.harness.agent import output_notes
+    wk = output_notes(tools.test_weekday_pattern(ticker="THYAO", pattern="MON_TUE_WED_DOWN_THU_FRI_UP",
+                                                 in_sample_start="2024-01-01", in_sample_end="2025-12-31",
+                                                 out_sample_start="2026-01-01", out_sample_end="2026-09-10"))
+    assert any(n.startswith("multiple_testing_note") for n in wk)
+    assert any(n.startswith("SMALL_SAMPLE_OUT_OF_SAMPLE") for n in wk)
+    rv = output_notes(tools.detect_reversal_events(ticker="ASELS", event="BB_LOWER_TOUCH", start="2024-01-01",
+                                                   conditions=["RSI_LOCAL_LOW & VOLUME_HIGH",
+                                                               "SUPERTREND_BEARISH & BELOW_CLOUD"]))
+    small = [n for n in rv if n.startswith("SMALL_SAMPLE")]
+    assert small and "RSI_LOCAL_LOW & VOLUME_HIGH" in small[0] and "SUPERTREND_BEARISH & BELOW_CLOUD" in small[0]
+    fu = output_notes(tools.calculate_fundamental_change(ticker="BIMAS", start="2024-01-01"))
+    assert any(n.startswith("causality_note") for n in fu) and any("INCOMPLETE_HORIZONS" in n for n in fu)
+
+
+def test_gate_findings_are_grouped_by_code_so_none_is_cut():
+    from bist_harness.harness.session import _by_code
+    issues = [{"code": "OUTLIER_DOMINATES", "detail": f"o{i}"} for i in range(6)] + \
+             [{"code": "INCOMPLETE_HORIZONS", "detail": "2026/Q2 20d"}]
+    assert _by_code(issues) == ["OUTLIER_DOMINATES x6: o0", "2026/Q2 20d"]

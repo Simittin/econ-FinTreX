@@ -75,6 +75,15 @@ def _bad_date_args(args: dict) -> dict:
     return bad
 
 
+def _by_code(issues: list[dict], limit: int = 12) -> list[str]:
+    """Gate findings grouped by code, so that no kind of finding is cut by a repeated one (observed: 5 of the 8
+    warnings shown were the same OUTLIER_DOMINATES and the others were cut)."""
+    groups: dict[str, list[str]] = {}
+    for i in issues:
+        groups.setdefault(i["code"], []).append(i["detail"])
+    return [d[0] if len(d) == 1 else f"{c} x{len(d)}: {d[0]}" for c, d in groups.items()][:limit]
+
+
 class AnalysisSession:
     def __init__(self, question: str, harness_config: HarnessConfig | None = None, db_path=None,
                  analysis_id: str | None = None, tool_backend=None):
@@ -113,8 +122,12 @@ class AnalysisSession:
         # taking the model's choice as the analysis date, refused the out-of-sample test as look-ahead. With
         # several readings (one date: 'as of' or 'since'; 9/10/2026: day or month first) select_universe offers
         # them as `end` and the model's choice becomes the analysis date.
+        self.date_options = E.date_reading_options(question)
+        # the dates tool calls may use (tool_dates) and the period start the question names
+        self.question_dates = E.question_dates(question)
+        self.question_start = E.question_period_start(question)
         self.date_readings = E.analysis_date_readings(question)
-        only = self.date_readings[0] if len(self.date_readings) == 1 else None
+        only = self.date_readings[0] if len(self.date_options) == 1 else None
         self.question_date = only if only and only <= config.AS_OF else None
         for t in self.named["unknown"]:
             self.issues.append(quality._issue("UNKNOWN_TICKER_OR_NO_PRICES",
@@ -143,6 +156,17 @@ class AnalysisSession:
         its latest date when it names a period; the reading chosen in select_universe when its date has several
         readings ('as of' or 'since'); without a date, the selected period end; otherwise AS_OF."""
         return self.question_date or (self.period or {}).get("end") or config.AS_OF
+
+    @property
+    def tool_dates(self) -> list[str] | None:
+        """The dates a tool call may use when the QUESTION defines its period (two or more dates, a year, or a
+        'since' date): the question's dates and the analysis date. Observed: the date range of a call was left to
+        the model, which could start a '01.01.2024 – 10.09.2026' study anywhere; the evaluation checks 'the right
+        date range'. None when the question gives no start (no date, or only an 'as of' date): a relative period
+        ('son 6 ayda') cannot be written with the question's dates, and the look-ahead check still applies."""
+        if not self.question_start:
+            return None
+        return sorted(set(self.question_dates) | {self.analysis_date, self.question_start})
 
     @property
     def blocked(self) -> bool:
@@ -346,10 +370,10 @@ class AnalysisSession:
             if not self.universe:
                 hint = ("Call select_universe: tickers and/or sector; end = the date the question asks about; leave "
                         "start empty so that the full history (statistics, backtests) is used.")
-                if len(self.date_readings) > 1:
-                    hint += (f" The question's date can be read in more than one way: end is one of "
-                             f"{self.date_readings}. Choose the question's own date if it asks AS OF that date; "
-                             f"choose {config.AS_OF} (the data end) if it asks about the period SINCE that date.")
+                if len(self.date_options) > 1:
+                    hint += (f" Give date_reading, one of {self.date_options}: AS_OF <date> if the question asks "
+                             "about the situation ON that date; SINCE <date> if it asks about the period FROM that "
+                             f"date until the data end ({config.AS_OF}). The harness sets end and start from it.")
                 return hint
             if self.plan is None and self.cfg.enforce_states:
                 return ("The universe is selected. Call plan_analysis(states=[...]) with ONLY the analysis states this "
@@ -440,6 +464,12 @@ class AnalysisSession:
                                 f"{future} after the analysis date of this question ({self.analysis_date}): nothing "
                                 "later can be used; leave the date out (the harness uses the analysis date) or, if "
                                 "the question needs it, conclude ANALYSIS_UNSAFE", "tool", name, args)
+        allowed = self.tool_dates if self.cfg.enforce_states else None
+        off = {k: v for k, v in args.items() if k in DATE_PARAMS and v is not None and allowed and v not in allowed}
+        if off:
+            return self._result(False, "BAD_ARGUMENTS", f"{off}: the dates of this question are {allowed}; a tool "
+                                "date is one of them, or left out (the harness then uses the question's period)",
+                                "tool", name, args)
         if self.period:
             # missing end/date arguments default to the analysis date, never to the tools' own AS_OF default
             params = inspect.signature(fn).parameters
@@ -447,6 +477,9 @@ class AnalysisSession:
             for p in inject:
                 if p in params and args.get(p) is None and (p != "out_sample_end" or args.get("out_sample_start")):
                     args[p] = self.analysis_date
+            # ... and a missing start to the start of the period the QUESTION names (not the tool's own default)
+            if "start" in params and args.get("start") is None and self.question_start:
+                args["start"] = self.question_start
         t0 = time.time()
         if name in SESSION_TOOLS:
             output = {"tool": name, "inputs": args, "as_of": config.AS_OF, **self.bundle(), "warnings": []}
@@ -560,8 +593,10 @@ class AnalysisSession:
 
     # ------------------------------------------------------------------ harness actions
     def select_universe(self, tickers: list[str] | None = None, sector: str | None = None,
-                        start: str | None = None, end: str | None = None) -> dict:
+                        start: str | None = None, end: str | None = None, date_reading: str | None = None) -> dict:
         args = {"tickers": tickers, "sector": sector, "start": start, "end": end}
+        if date_reading is not None:
+            args["date_reading"] = date_reading
         g = self._guard("select_universe", args)
         if g:
             return g
@@ -640,29 +675,29 @@ class AnalysisSession:
         except ValueError as ex:
             return self._result(False, "BAD_ARGUMENTS", f"dates must be YYYY-MM-DD: {ex}", name="select_universe",
                                 args=args)
-        if len(self.date_readings) > 1:
-            # the model chooses the reading of the question's date; without a choice, the earliest reading (the
-            # most restrictive one: it can only leave data out, never use data after the question's date)
-            chosen = str(e_req.date()) if end else self.date_readings[0]
-            if chosen not in self.date_readings:
-                return self._result(False, "BAD_ARGUMENTS", f"the question's date gives end = one of "
-                                    f"{self.date_readings}", name="select_universe", args=args)
+        if len(self.date_options) > 1:
+            option = self._date_option(date_reading, end)
+            if option is None:
+                return self._result(False, "BAD_ARGUMENTS", f"give date_reading, one of {self.date_options}",
+                                    name="select_universe", args=args)
+            since, chosen = E.reading_dates(option)
             e_req = pd.Timestamp(chosen)
             if chosen <= config.AS_OF:
                 self.question_date = chosen
-            mentions = E.date_mentions(self.question)
-            readings = sorted({r for r in mentions[0] if r}) if len(mentions) == 1 else []
-            if chosen == config.AS_OF and readings and chosen not in readings:
-                notes.append(f"the question's date ({' / '.join(readings)}) is read as the START of the period "
-                             f"(since); analysis date {chosen}")
-                if not start and len(readings) == 1:
-                    s = pd.Timestamp(readings[0])
+            if since:
+                notes.append(f"the question's date {since} is read as the START of the period (since); analysis "
+                             f"date {chosen}")
+                self.question_start = since
+                if not start:
+                    s = pd.Timestamp(since)
             else:
                 notes.append(f"analysis date {chosen}: the question is asked as of this date")
         if e_req > pd.Timestamp(config.AS_OF):
             self.issues.append(quality._issue("LOOKAHEAD_DATE_AFTER_AS_OF",
                                               f"requested period ends {e_req.date()}, after {config.AS_OF}"))
             notes.append(f"period end {e_req.date()} is after the analysis date {config.AS_OF}: ANALYSIS_UNSAFE")
+        if not start and self.question_start:
+            s = pd.Timestamp(self.question_start)
         e = min(e_req, pd.Timestamp(config.AS_OF))
         if self.question_date and e > pd.Timestamp(self.question_date):
             e = pd.Timestamp(self.question_date)
@@ -678,6 +713,18 @@ class AnalysisSession:
         if self.cfg.memory:
             res["past_cases"] = self.store.past_cases(focus, self.id)
         return res
+
+    def _date_option(self, date_reading: str | None, end: str | None) -> str | None:
+        """The chosen reading of the question's date. A caller that gives `end` instead (MCP, scripts): the
+        reading with that end. Neither: the earliest 'as of' reading, the most restrictive one (it can only leave
+        data out, never use data after the question's date)."""
+        if date_reading is not None:
+            return date_reading if date_reading in self.date_options else None
+        if end:
+            hits = [o for o in self.date_options if E.reading_dates(o)[1] == end]
+            return hits[0] if len(hits) == 1 else None
+        as_of = sorted((o for o in self.date_options if o.startswith("AS_OF")), key=lambda o: o.split()[1])
+        return as_of[0] if as_of else self.date_options[0]
 
     def plan_analysis(self, states: list[str], reason: str = "") -> dict:
         """The orchestrator's plan: the optional analysis states this question needs (doc section 20). With a
@@ -784,10 +831,7 @@ class AnalysisSession:
             rep.setdefault(by.get(i["severity"], "warnings"), []).append(i)
         self.gate = level
         self.gate_report = {"gate": level, "allowed_actions": sorted(GATE_ALLOWED[level]),
-                            "hard_blocks": [i["detail"] for i in rep["hard_blocks"]][:8],
-                            "unsafe": [i["detail"] for i in rep["unsafe"]][:8],
-                            "investigate": [i["detail"] for i in rep["investigate"]][:8],
-                            "warnings": [i["detail"] for i in rep["warnings"]][:8],
+                            **{k: _by_code(rep[k]) for k in ("hard_blocks", "unsafe", "investigate", "warnings")},
                             "n_warnings": len(rep["warnings"])}
         con = self.contradictions()
         if con["blocking"] or con["info"]:
@@ -843,6 +887,10 @@ class AnalysisSession:
                                             day_counts={d for e in self.evidence.values()
                                                         for d in E.path_day_counts(e["path"])})
             problems += E.check_script(explanation or "", self.question)
+            days = {d for e in self.evidence.values() for d in E.path_day_counts(e["path"])}
+            problems += E.check_citations(explanation or "", self.evidence, self.question,
+                                          lambda t: E.number_supported(t, nums)
+                                          or (t.isdigit() and int(t) in days))
             problems += E.check_entities(explanation or "", set(load_universe()["ticker"]), self._entity_support())
             if action in ACTIONS and action not in GATE_ALLOWED[self.gate]:
                 problems.append(f"GATE_FORBIDS: gate is {self.gate}; allowed actions: "

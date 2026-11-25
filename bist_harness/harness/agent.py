@@ -25,8 +25,8 @@ from pathlib import Path
 
 from .. import config, tools
 from . import evidence as E
-from ..tools import ENVELOPE_KEYS, NOISE_KEYS, PREVIEW_LINES, RESULT_FIELDS
-from .session import AnalysisSession
+from ..tools import ENVELOPE_KEYS, NOISE_KEYS, NOTE_SUFFIX, PREVIEW_LINES, RESULT_FIELDS
+from .session import DATE_PARAMS, AnalysisSession
 from .states import (ACTIONS, DEFAULT_DB, NOT_EVIDENCE_TOOLS, NOT_IN_UNIVERSE, STATE_TOOLS, STATES,
                      HarnessConfig)
 
@@ -68,8 +68,8 @@ ACTION_DOCS = {
                "RUN_BACKTEST you may go back to an analysis state.",
     "select_universe": "Choose the focus `tickers` (list) and/or a `sector`. `end` = the date the question asks about "
                        f"(YYYY-MM-DD, at most {config.AS_OF}). When the question's date can be read in several ways, "
-                       "`end` lists them: the date itself if the question asks AS OF it, the data end if it asks about "
-                       "the period SINCE it. Leave `start` empty: statistics and backtests need the full history (a "
+                       "`date_reading` lists them: AS_OF <date> if the question asks about the situation on that date, "
+                       "SINCE <date> if it asks about the period from that date on. Leave `start` empty: statistics and backtests need the full history (a "
                        "'20-day window' is a tool parameter, not the analysis period). A question about stocks needs "
                        f"no sector. Only if the question asks about a SECTOR that is not in the list: "
                        f"sector='{NOT_IN_UNIVERSE}'. Call it once.",
@@ -183,6 +183,14 @@ def offered_functions(s: AnalysisSession) -> list[dict]:
     choices = tools.param_choices((s.universe or {}).get("tickers")) if enforce else None
     out = [function_schema(n, tools.REGISTRY[n], tools.REGISTRY[n].__doc__ or n, enforce, choices, s.cfg.tool_doc_chars)
            for n in s.allowed_tools() if n not in skip]
+    if enforce and s.tool_dates:
+        # the date range of a call comes from the question: its dates are the only values (or none: the
+        # harness then uses the question's period)
+        for f in out:
+            for p, spec in f["function"]["parameters"]["properties"].items():
+                if p in DATE_PARAMS:
+                    spec.clear()
+                    spec.update({"type": "string", "enum": s.tool_dates})
     for a in s.allowed_actions():
         if a in ACTION_DOCS:
             f = function_schema(a, getattr(s, a), ACTION_DOCS[a], enforce, choices, s.cfg.tool_doc_chars)
@@ -197,11 +205,17 @@ def offered_functions(s: AnalysisSession) -> list[dict]:
                 # the closed sector list with its exit: the question's sector may not be in the study universe
                 sec = f["function"]["parameters"]["properties"]["sector"]
                 sec["enum"] = [*sec["enum"], NOT_IN_UNIVERSE]
-            if a == "select_universe" and enforce and len(s.date_readings) > 1:
-                # the readings of the question's date ('as of' / 'since', day / month order): the model chooses
-                f["function"]["parameters"]["properties"]["end"] = {"type": "string", "enum": s.date_readings}
-                f["function"]["parameters"]["required"] = sorted(set(f["function"]["parameters"]["required"])
-                                                                 | {"end"})
+            if a == "select_universe" and enforce:
+                props = f["function"]["parameters"]["properties"]
+                if len(s.date_options) > 1:
+                    # the readings of the question's date ('as of' / 'since', day / month order): the model chooses
+                    # the ROLE of the date, the harness derives end and start (a free `end` is not offered)
+                    props.pop("end", None)
+                    props["date_reading"] = {"type": "string", "enum": s.date_options}
+                    f["function"]["parameters"]["required"] = sorted(
+                        set(f["function"]["parameters"]["required"]) | {"date_reading"})
+                else:
+                    props.pop("date_reading", None)
             if a == "commit_evidence" and enforce:
                 # only (call, path) pairs that exist: one alternative per call with that call's listed paths
                 # (qwen2.5:7b invented 'lag_vs_xu100' 8 times although the error listed the real fields)
@@ -412,6 +426,41 @@ def path_preview(output: dict, limit: int = 45, tool: str | None = None, focus: 
     return [lines[i][1] for i in sorted(range(len(lines)), key=lambda i: keys[i])[:limit]]
 
 
+def output_notes(output: dict, limit: int = 8, chars: int = 320) -> list[str]:
+    """Warnings (at any depth, with where they come from) and result notes of a tool output; a warning code that
+    repeats is listed once with its count ('OUTLIER_DOMINATES x5: ...')."""
+    found: list[tuple[str, str]] = []
+
+    def walk(x, p):
+        if isinstance(x, dict):
+            for k, v in x.items():
+                where = f"{p}.{k}" if p else str(k)
+                if k == "warnings" and isinstance(v, list):
+                    found.extend((p, str(w)) for w in v)
+                elif k.endswith(NOTE_SUFFIX) and isinstance(v, str):
+                    found.append((p, f"{k}: {v}"))
+                else:
+                    walk(v, where)
+        elif isinstance(x, list):
+            for v in x:
+                walk(v, p)
+    walk(output, "")
+    # group by the warning code ('SMALL_SAMPLE: only 5 ...'), keeping WHERE each one comes from: two conditions
+    # with few events are two facts the explanation needs (observed: grouped to one line, the second was lost)
+    groups: dict[str, list[str]] = {}
+    for where, text in dict.fromkeys(found):
+        code, _, detail = text.partition(":")
+        groups.setdefault(code.strip(), []).append(f"{where}: {detail.strip()}" if where else detail.strip())
+    out = []
+    for code, items in groups.items():
+        if not any(items):
+            out.append(code[:chars])
+            continue
+        shown = "; ".join(items[:3]) + ("; ..." if len(items) > 3 else "")
+        out.append((f"{code}: {shown}" if len(items) == 1 else f"{code} x{len(items)}: {shown}")[:chars])
+    return out[:limit]
+
+
 def _args_brief(args: dict) -> str:
     """'(sector=Perakende, date=2026-09-10)': which call this was, so that evidence from it can be read."""
     keep = {k: v for k, v in args.items() if k in ("ticker", "tickers", "sector", "event", "pattern", "date", "end")}
@@ -433,7 +482,7 @@ def listed_calls(s: AnalysisSession) -> list[tuple[dict, list[str] | None]]:
     for c in calls:
         lines = path_preview(c["output"], PREVIEW_LINES.get(c["tool"], 6), c["tool"],
                              preview_focus(c["args"], s.question, named))
-        size = sum(len(ln) + 40 for ln in lines)
+        size = sum(len(ln) + 40 for ln in lines) + sum(len(n) + 12 for n in output_notes(c["output"]))
         if used + size > s.cfg.paths_char_budget:
             out.append((c, None))
             continue
@@ -452,6 +501,7 @@ def paths_block(s: AnalysisSession) -> list[str]:
         # Each line is already the two arguments of commit_evidence; the call is described in a comment that
         # cannot be mistaken for a path (a 'tool(args):' header was copied as a path by qwen2.5:7b).
         out.append(f"# {c['call_id']} = {c['tool']} {_args_brief(c['args'])}".rstrip())
+        out += [f"#   read: {n}" for n in output_notes(c["output"])]
         for ln in lines:
             path, value = ln.split(" = ", 1)
             out.append(f'call_id="{c["call_id"]}" path="{path}"   value: {value}')
@@ -490,8 +540,19 @@ def user_message(s: AnalysisSession, last: dict | None, recent: list[str], nudge
         view["gate_allowed_actions"] = s.gate_report["allowed_actions"]
     parts = ["OBSERVATION:", json.dumps(view, ensure_ascii=False, default=str)]
     if s.state in ("BUILD_EVIDENCE", "RUN_BACKTEST"):
-        parts.append("PATHS (copy one into commit_evidence):")
+        parts.append("PATHS (copy one into commit_evidence; '# read:' lines are warnings and notes to take into "
+                     "account, not evidence):")
         parts += paths_block(s)
+    if s.gate_report and s.state in ("RISK_GATE", "GENERATE_EXPLANATION"):
+        # what the explanation must take into account: the gate's findings and the notes of the evidence calls
+        g = s.gate_report
+        findings = [f"{k}: {d}" for k in ("hard_blocks", "unsafe", "investigate", "warnings") for d in g.get(k, [])]
+        used = dict.fromkeys(e["call_id"] for e in s.evidence.values())
+        notes = list(dict.fromkeys(n for cid in used if cid in s.calls for n in output_notes(s.calls[cid]["output"])))
+        if findings or notes:
+            parts.append("TAKE INTO ACCOUNT IN THE EXPLANATION (risk gate findings, warnings and notes of the "
+                         "evidence):")
+            parts += [f"- {x}" for x in findings + notes]
     if last is not None:
         shown = {k: last.get(k) for k in ("ok", "code", "detail", "call_id", "eid", "value", "problems") if
                  last.get(k) not in (None, "", [])}
