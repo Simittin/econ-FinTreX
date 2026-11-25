@@ -220,3 +220,13 @@ def test_the_universe_wide_scan_compares_each_stock_with_its_own_sector():
     shown = _shown("rank_sector_relative_strength", {"sector": ALL_SECTORS, "windows": [20]})
     assert "windows.20d.most_lagging_in_strong_sector" in shown and any(p.endswith(".sector") for p in shown)
 
+
+
+def test_rows_are_named_by_a_name_also_in_a_logged_output():
+    """A logged output has its keys sorted: peers were then named [rank_in_sector=3] instead of [ticker=MGROS]."""
+    import json
+    from bist_harness.harness.store import dumps
+    out = json.loads(dumps(tools.rank_sector_relative_strength(tickers=["BIMAS", "MGROS", "MAVI"], windows=[10])))
+    shown = [ln.split(" = ", 1)[0] for ln in path_preview(out, 16, "rank_sector_relative_strength")]
+    peers = [p for p in shown if ".peers[" in p]
+    assert peers and all(".peers[ticker=" in p for p in peers)

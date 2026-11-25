@@ -380,15 +380,20 @@ def _discriminating(focus: dict | None, paths: list[str]) -> dict | None:
 def _row_key(rows: list[dict], columns: list[str]) -> str | None:
     """The column that names a row in a path ('[period=2026/Q2]'): the first one whose values are distinct, so
     that the path selects exactly ONE row (observed: news rows named by their publication time, which two
-    disclosures can share; false_positive_examples named by a ticker that occurs twice). Identifier-like values
-    (text, whole numbers) are preferred; None when no column is distinct (rows are then named by position)."""
+    disclosures can share; false_positive_examples named by a ticker that occurs twice). A row is named by a
+    name: text first, then whole numbers, then any distinct value; the column order is no guide, because a
+    logged output has its keys sorted (observed: peers named by rank_in_sector instead of ticker). None when no
+    column is distinct (rows are then named by position)."""
     def distinct(c):
         vals = [r.get(c) for r in rows]
         return all(isinstance(v, (str, int, float)) and not isinstance(v, bool) for v in vals) and \
             len({str(v) for v in vals}) == len(vals)
     cols = [c for c in columns if all(c in r for r in rows) and distinct(c)]
-    named = [c for c in cols if all(isinstance(r[c], (str, int)) for r in rows)]
-    return (named or cols or [None])[0]
+    for kind in (str, int):
+        named = [c for c in cols if all(isinstance(r[c], kind) for r in rows)]
+        if named:
+            return named[0]
+    return (cols or [None])[0]
 
 
 def path_preview(output: dict, limit: int = 45, tool: str | None = None, focus: dict | None = None) -> list[str]:
