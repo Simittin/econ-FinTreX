@@ -348,11 +348,23 @@ def get_macro_context(start: str | None = None, end: str | None = None, ticker: 
 
 
 def get_news_events(ticker: str | None = None, topic: str | None = None, start: str | None = None,
-                    end: str | None = None) -> dict:
-    """Timestamped, legally accessible news/event metadata (not connected yet)."""
-    return _wrap("get_news_events", {"ticker": ticker, "topic": topic, "start": start, "end": end},
-                 lambda w: {"status": "NOT_AVAILABLE", "events": [],
-                            "warnings": ["NEWS_COVERAGE_SPARSE: no news source connected; do not use news evidence"]})
+                    end: str | None = None, categories: list[str] | None = None, include_routine: bool = False,
+                    include_related: bool = False, limit: int = 15) -> dict:
+    """Timestamped company event metadata from KAP disclosures (official, public) published in [start, end]:
+    newest first, with an event category, the KAP id and counts per category. Context only: a disclosure is the
+    company's own statement, not a verified fact and not a price direction. Macro news is not in this source."""
+    from .news import query_news
+
+    def body(w):
+        s, e = _dates(start, end, w)
+        res = query_news(ticker, topic, s, e, categories, include_routine, include_related, max(1, min(limit, 30)))
+        res["status"] = "OK"
+        if res["n_events"] == 0:
+            w.append(f"NEWS_COVERAGE_SPARSE: no matching KAP disclosure in {s.date()}..{e.date()}")
+        res["coverage_note"] = "company disclosures only; macro / geopolitical news are not covered (use get_macro_context)"
+        return res
+    return _wrap("get_news_events", {"ticker": ticker, "topic": topic, "start": start, "end": end,
+                                     "categories": categories}, body)
 
 
 def get_speech_features(source_id: str | None = None) -> dict:
@@ -423,6 +435,7 @@ def _describe() -> None:
     from .patterns import PRESETS
     from .sector import build_sector_peer_groups
     from .strategies import STRATEGY_TYPES
+    from .news import CATEGORIES as NEWS_CATEGORIES
 
     dates = f"Dates are YYYY-MM-DD; nothing after {config.AS_OF} is used (later dates are clamped and reported)."
     sectors = f"sector: a group {sorted(build_sector_peer_groups())}, a sector label (e.g. 'Banking', 'Çimento') " \
@@ -451,6 +464,10 @@ def _describe() -> None:
                         "{technical_event fields}} compares A-E with the same metrics. weekday uses the weekday "
                         "pattern form. walk_forward_folds: same rule on N consecutive periods (0 = off). " + dates,
         "check_data_quality": "Run it on every analysis bundle before concluding. " + dates,
+        "get_news_events": f"categories: optional subset of {NEWS_CATEGORIES}; topic: a category name or a word "
+                           "searched in title/summary (Turkish characters optional); include_routine adds "
+                           "administrative notices; include_related adds disclosures where the stock is only a "
+                           "related party; limit: at most 30 events shown (counts cover all). " + dates,
     }
     for name, text in extra.items():
         fn = globals()[name]

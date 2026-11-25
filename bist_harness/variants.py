@@ -14,7 +14,10 @@ five variants differ only in the evidence they use and are compared with the sam
                               before t, at least 120 observations) and no policy-rate hike in the last 30 days.
                               Hard-risk periods found 2024-2026: the Jan-Apr 2024 hikes, the March 2025 FX
                               shock and the April 2025 hike
-  E  + News / speech          no verified news layer is connected: E equals D and says so
+  E  + News (risk veto)       no company-specific risk event in the KAP disclosures of the stock (its own
+                              disclosures, not related-party mentions) published in the 5 sessions up to the close
+                              of the signal day: litigation/regulation, operations disruption, response to rumours
+                              (team decision 2026-11-25). A veto only, never a direction; no speech layer exists
 
 Every filter uses only information available at the close of the signal day (no look-ahead).
 """
@@ -31,8 +34,10 @@ EVIDENCE_USED = {
     "B": "A + sector median and the stock's lag vs it",
     "C": "B + latest disclosed quarter label (point-in-time)",
     "D": "C + macro regime (USD/TRY shock, policy-rate hikes)",
-    "E": "D + verified news/speech context (not available: equals D)",
+    "E": "D + no KAP risk event (litigation, disruption, rumour response) in the last 5 sessions",
 }
+NEWS_RISK_CATEGORIES = ("LITIGATION_REGULATION", "OPERATIONS_DISRUPTION", "RUMOR_RESPONSE")
+NEWS_LOOKBACK_SESSIONS = 5
 SECTOR_WINDOW = 20
 FX_WINDOW = 20
 FX_QUANTILE = 0.95
@@ -91,6 +96,31 @@ def macro_hard_risk(dates: pd.DatetimeIndex) -> pd.Series:
     return shock | recent
 
 
+def news_risk_vetoes(sig: pd.DataFrame) -> list[dict]:
+    """Signals vetoed by variant E: a risk-category KAP disclosure of the stock itself published after the close
+    of the session NEWS_LOOKBACK_SESSIONS before the signal day and up to the close of the signal day (18:00),
+    i.e. only news known when the signal is formed."""
+    from .data import trading_calendar
+    from .kap import MARKET_CLOSE
+    from .news import load_news
+    news = load_news()
+    news = news[(news["relation"] == "primary") & news["category"].isin(NEWS_RISK_CATEGORIES)]
+    cal = trading_calendar()
+    close = pd.Timedelta(MARKET_CLOSE)
+    out = []
+    for d, t in zip(sig["date"], sig["ticker"]):
+        d = pd.Timestamp(d)
+        i = int(cal.searchsorted(d))
+        lo = cal[max(0, i - NEWS_LOOKBACK_SESSIONS)] + close
+        hit = news[(news["ticker"] == t) & (news["publish_ts"] > lo) & (news["publish_ts"] <= d + close)]
+        if len(hit):
+            h = hit.iloc[-1]
+            out.append({"date": str(d.date()), "ticker": t, "kap_id": int(h["disclosure_index"]),
+                        "published": h["publish_ts"].strftime("%Y-%m-%d %H:%M"), "category": h["category"],
+                        "summary": str(h["summary"])[:80]})
+    return out
+
+
 def filter_signals(signals: pd.DataFrame, direction: int, variant: str) -> tuple[pd.DataFrame, list[dict]]:
     """Signals [date, ticker] kept by `variant`, and the funnel (signals left after each layer)."""
     if variant not in VARIANTS:
@@ -132,9 +162,15 @@ def filter_signals(signals: pd.DataFrame, direction: int, variant: str) -> tuple
         hard = macro_hard_risk(pd.DatetimeIndex(sorted(set(sig["date"]))))
         sig = sig[~sig["date"].map(hard).astype(bool).to_numpy()]
     funnel.append({"variant": "D", "signals": int(len(sig))})
-    if variant == "D":
+    if variant == "D" or sig.empty:
+        if variant == "E":
+            funnel.append({"variant": "E", "signals": 0, "vetoed_by_news": []})
         return sig, funnel
-    funnel.append({"variant": "E", "signals": int(len(sig)), "note": "no verified news layer: equals D"})
+    # E: KAP news risk veto
+    vetoes = news_risk_vetoes(sig)
+    vetoed = {(v["date"], v["ticker"]) for v in vetoes}
+    sig = sig[[(str(pd.Timestamp(d).date()), t) not in vetoed for d, t in zip(sig["date"], sig["ticker"])]]
+    funnel.append({"variant": "E", "signals": int(len(sig)), "vetoed_by_news": vetoes})
     return sig, funnel
 
 
@@ -172,5 +208,6 @@ def compare_variants(base: dict, start=None, end=None) -> dict:
             "hold_days": hold, "variants": rows, "funnel": funnel,
             "best_with_enough_trades": best["variant"] if best["n_trades"] >= config.MIN_EVENTS_WARNING else None,
             "notes": ["each variant adds one evidence layer to the previous one; all filters use only information "
-                      "known at the signal day's close", "E equals D: no verified news/speech layer is connected"],
+                      "known at the signal day's close", "E vetoes signals after a KAP risk disclosure of the stock "
+                      "in the last 5 sessions (veto only, no direction); no speech layer is connected"],
             "warnings": warnings}
