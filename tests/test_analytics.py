@@ -152,3 +152,22 @@ def test_sector_ranking_survives_a_member_without_a_bar():
     assert any(w.startswith("MISSING_BAR") for w in out["warnings"])
     w = out["windows"]["20d"]
     assert len(w["peers"]) < len(out["members"])                      # the stock without a bar is excluded
+
+
+def test_weekday_pattern_is_broken_down_by_market_regime():
+    """Doc section 12: test the pattern in different market regimes (XU100 direction, volatility). Each regime
+    is compared with its own unconditional rate, and the regime label of a date never uses later data."""
+    from bist_harness.data import get_index_history
+    from bist_harness.events import market_regimes
+    from bist_harness.patterns import test_weekday_pattern as twp
+    res = twp("THYAO", "DDD => UU")
+    reg = res["periods"]["in_sample"]["by_regime"]
+    assert {"XU100_UP", "XU100_DOWN", "HIGH_VOL", "LOW_VOL", "stable_across_regimes"} <= set(reg)
+    assert reg["XU100_UP"]["n_condition"] + reg["XU100_DOWN"]["n_condition"] <= \
+        res["periods"]["in_sample"]["n_condition"]
+    market = get_index_history(warmup=True)
+    dates = market.index[300::97]
+    full = market_regimes(market, dates)
+    for d in dates:                                                        # causal: cut the future away
+        cut = market_regimes(market.loc[:d], pd.DatetimeIndex([d]))
+        assert cut.loc[d].equals(full.loc[d])

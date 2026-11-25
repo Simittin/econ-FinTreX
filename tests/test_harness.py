@@ -95,7 +95,7 @@ def test_evidence_value_is_read_from_the_tool_output(db):
     bad = s.step("commit_evidence", {"call_id": cid, "path": "windows.20d.peers[ticker=ZZZ].return"})
     assert bad["code"] == "EVIDENCE_PATH_ERROR" and "BIMAS" in bad["detail"]     # lists the valid choices
     label = s.step("commit_evidence", {"call_id": cid, "path": "windows.20d.most_lagging", "label": "lag of 42.7%"})
-    assert label["code"] == "EVIDENCE_LABEL_NUMBER"
+    assert label["code"] == "BAD_ARGUMENTS"                       # the model writes no label: the harness does
     assert s.step("commit_evidence", {"call_id": "C1", "path": "windows"})["code"] == "EVIDENCE_PATH_ERROR"
 
 
@@ -146,7 +146,10 @@ def test_candidate_needs_its_own_evidence_and_a_backtest(db):
 
 
 def test_candidate_with_backtest_is_accepted(db):
-    s, rank = _to_evidence(db)
+    # 2026-09-10, Perakende, 20 days: the sector is strong and MAVI is its most lagging stock (real data); the
+    # candidate is about MAVI, so MAVI is the analysed stock
+    s, rank = _to_evidence(db, tickers=("MAVI",))
+    assert rank["output"]["windows"]["20d"]["most_lagging"] == "MAVI"
     s.step("commit_evidence", {"call_id": rank["call_id"], "path": "windows.20d.most_lagging"})
     s.step("advance", {"to": "RUN_BACKTEST", "reason": "single rule"})
     bt = s.step("run_backtest", {"strategy": {"type": "sector_catchup", "sector": "Perakende"},
@@ -275,11 +278,12 @@ def test_dates_must_be_iso_and_future_mentions_are_found(db):
     for d in ("10/15/2026", "15 Ekim 2026", "2026-02-30"):
         assert s.step("get_stock_history", {"ticker": "THYAO", "end": d})["code"] == "BAD_ARGUMENTS"
     assert not s.calls
-    for q, hit in (("15 Ekim 2026 itibarıyla?", "2026-10-15"), ("2027 yılında?", "2027"), ("Ekim 2026'da?", "Ekim 2026"),
-                   ("October 3, 2026?", "2026-10-03"), ("2026/Q3 bilançosu?", "2026/Q3")):
-        assert hit in E.future_mentions(q), q
+    from bist_harness.harness.dates import future_spans
+    for q, hit in (("15 Ekim 2026 itibarıyla?", "15 Ekim 2026"), ("2027 yılında?", "2027"), ("Ekim 2026'da?", "Ekim 2026"),
+                   ("October 3, 2026?", "October 3, 2026"), ("2026/Q3 bilançosu?", "2026/Q3")):
+        assert any(hit in f for f in future_spans(q)), q
     for q in ("Eylül 2026 başında?", "5 Eylül 2026?", "2026/Q2 bilançosu?", "10.09.2026", "market 2026"):
-        assert E.future_mentions(q) == [], q
+        assert future_spans(q) == [], q
     nums, dates, texts = [], set(), []
     E.collect(["2026-08-05", 0.05], nums, dates, texts)
     assert E.check_explanation("5 Ağustos 2026 (E1)", nums, dates, {"E1"}) == []
@@ -363,7 +367,8 @@ def test_the_question_date_is_the_look_ahead_limit(db):
     from bist_harness import tools as T
     s = AnalysisSession("AKBNK 30.06.2025 itibarıyla sektörüne göre nasıldı?", db_path=db)
     s.step("advance")
-    s.step("select_universe", {"tickers": ["AKBNK"], "end": "2025-06-30"})
+    s.step("select_universe", {"tickers": ["AKBNK"], "date_role": "AS_OF", "question_dates": [
+        {"quote": "30.06.2025", "first_day": "2025-06-30", "last_day": "2025-06-30"}]})
     assert s.analysis_date == "2025-06-30" and not s.blocked
     s.step("advance")
     r = s.step("get_stock_history", {"ticker": "AKBNK", "end": "2026-09-10"})
@@ -383,3 +388,15 @@ def test_the_question_date_is_the_look_ahead_limit(db):
     assert any(p.startswith("LOOKAHEAD_DATE: 2025-07-15") for p in bad["problems"])
     cpi = T.get_macro_context("2025-01-01", "2025-06-30")["series"]["cpi"]
     assert cpi["latest_published"] <= "2025-06-30"                                # June CPI is published in July
+
+
+def test_scaled_numbers_are_checked_at_their_precision():
+    """Observed: 651157000 written as '651,16 milyon' was rejected as unsupported. A scale word divides the
+    value; the written precision still applies, so '652 milyon' or a bare '651.16' are not accepted."""
+    from bist_harness.harness.evidence import _tokens, number_supported
+    v = [651157000.0]
+    assert number_supported("651,16 milyon", v) and number_supported("651 milyon", v)
+    assert number_supported("0,65 milyar", v) and number_supported("651.157 bin", v)
+    assert not number_supported("652 milyon", v) and not number_supported("651.16", v)
+    assert not number_supported("65,1 milyon", v)
+    assert _tokens("651,16 milyon TL, 5 binde, 7 milyonluk") == ["651,16 milyon", "5", "7"]

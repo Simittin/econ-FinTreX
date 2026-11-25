@@ -79,6 +79,17 @@ STRATEGY_TYPES = {
 }
 
 
+def positive_days(name: str, values) -> list[int]:
+    """Day counts (windows, holding periods, horizons) are positive integers. A negative one shifts the series
+    the other way, i.e. reads FUTURE prices (observed: a sector_catchup backtest with window=-5 ran and traded);
+    zero divides by nothing (observed: hold=0 crashed with IndexError)."""
+    vals = list(values) if isinstance(values, (list, tuple)) else [values]
+    bad = [v for v in vals if isinstance(v, bool) or not isinstance(v, int) or v < 1]
+    if bad or not vals:
+        raise ValueError(f"{name} must be positive whole numbers of trading days, got {values!r}")
+    return vals
+
+
 def validate_spec(spec: dict) -> None:
     """Raise ValueError (with the allowed values) unless `spec` is a valid strategy definition. Cheap: no data."""
     if not isinstance(spec, dict):
@@ -107,6 +118,13 @@ def validate_spec(spec: dict) -> None:
     else:
         if _parse(spec["pattern"])[0] != "weekday":
             raise ValueError("weekday strategy needs a weekday-anchored pattern, e.g. 'MON-,TUE- => THU+'")
+    for k, default in STRATEGY_TYPES[kind]["optional"].items():
+        if k in spec and isinstance(default, int) and not isinstance(default, bool):
+            positive_days(f"strategy.{k}", spec[k])            # hold, window, episode_gap
+    if kind == "sector_catchup" and "lag_threshold" in spec and not (
+            isinstance(spec["lag_threshold"], (int, float)) and spec["lag_threshold"] < 0):
+        raise ValueError(f"lag_threshold is a lag below the sector median, a negative fraction such as -0.05; got "
+                         f"{spec['lag_threshold']!r}")
     unknown = set(spec) - {"type", "name", *STRATEGY_TYPES[kind]["optional"],
                            *[k for f in STRATEGY_TYPES[kind]["required"] for k in f.split(" | ")]}
     if unknown:

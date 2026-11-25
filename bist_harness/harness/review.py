@@ -22,8 +22,9 @@ def render(final: dict) -> str:
              + ("   (forced by the harness)" if final.get("forced_by_harness") else ""), "", "Explanation:",
              str(final.get("explanation") or ""), "", "Committed evidence:"]
     for e in final.get("committed_evidence", []):
-        lines.append(f"  {e['eid']}: {json.dumps(e['value'], ensure_ascii=False)}   [{e.get('source', '')}] "
-                     f"{e.get('label') or ''}")
+        # what the value IS, built by the harness from the call and the path (the model writes no label)
+        lines.append(f"  {e['eid']} = {json.dumps(e['value'], ensure_ascii=False)}")
+        lines.append(f"      meaning: {e.get('meaning') or e.get('source', '')}")
     gate = final.get("risk_gate") or {}
     if gate:
         lines += ["", f"Risk gate: {gate.get('gate')}"]

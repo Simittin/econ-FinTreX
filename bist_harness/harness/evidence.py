@@ -8,10 +8,13 @@
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import re
+from functools import lru_cache
 
 from .. import config
+from . import dates as D
 
 _SEG = re.compile(r"([^.\[\]]+)|\[([^\]]+)\]")
 
@@ -28,8 +31,8 @@ def resolve(output: dict, path: str):
     """
     cur = output
     walked = []
-    for key, sel in _SEG.findall(path.strip()):
-        key, sel = key.strip(), sel.strip()
+    for raw_key, raw_sel in _SEG.findall(path.strip()):
+        key, sel = raw_key.strip(), raw_sel.strip()
         if not key and not sel:
             continue
         if key:
@@ -53,7 +56,7 @@ def _is_table(x) -> bool:
 def _select(cur, sel: str, where: str):
     rows = cur
     if _is_table(cur):
-        rows = [dict(zip(cur["columns"], r)) for r in cur["rows"]]
+        rows = [dict(zip(cur["columns"], r, strict=False)) for r in cur["rows"]]
     if not isinstance(rows, list):
         raise KeyError(f"'{where}' is not a list or table, cannot apply [{sel}]")
     if "=" not in sel:
@@ -70,49 +73,26 @@ def _select(cur, sel: str, where: str):
 
 
 # ----------------------------------------------------------------------------- numbers and dates
-_ISO = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})(?:[ T]\d{2}:\d{2}(?::\d{2})?)?\b")
-_TR_DATE = re.compile(r"\b(\d{1,2})[./](\d{1,2})[./](\d{4})\b")
-# Full month names only (Turkish with and without diacritics, English): abbreviations such as 'mar' or
-# 'dec' would also match ordinary words ('market 2026', 'decline 2026').
-MONTHS = {m: i + 1 for i, names in enumerate([
-    ("ocak", "january"), ("şubat", "subat", "february"), ("mart", "march"), ("nisan", "april"),
-    ("mayıs", "mayis", "may"), ("haziran", "june"), ("temmuz", "july"), ("ağustos", "agustos", "august"),
-    ("eylül", "eylul", "september"), ("ekim", "october"), ("kasım", "kasim", "november"),
-    ("aralık", "aralik", "december"),
-]) for m in names}
-_M = "|".join(sorted(MONTHS, key=len, reverse=True))
-_SUFFIX = r"(?:'?[a-zıüşöçğ]{0,4})"                                       # Ekim'de, Ekimde, Ağustos'ta
-_DAY_MONTH_YEAR = re.compile(rf"\b(\d{{1,2}})\s+({_M}){_SUFFIX}\s+(\d{{4}})\b", re.IGNORECASE)   # 15 Ekim 2026
-_MONTH_DAY_YEAR = re.compile(rf"\b({_M})\s+(\d{{1,2}}),?\s+(\d{{4}})\b", re.IGNORECASE)          # October 15, 2026
-_MONTH_YEAR = re.compile(rf"\b({_M}){_SUFFIX}\s+(\d{{4}})\b", re.IGNORECASE)                     # Ekim 2026
-_PERIOD = re.compile(r"\b(\d{4})\s*/?\s*(?:Q|Ç)\s*([1-4])\b", re.IGNORECASE)
+# Dates are found by harness/dates.py (no formats or month names written here); quarter labels ('2026/Q2') are
+# tool vocabulary.
+_PERIOD = D.PERIOD
 _IDS = re.compile(r"\b[EC]\d+\b")
 _LIST_MARK = re.compile(r"(?m)^\s*\d+[.)]\s")
-_NUM = re.compile(r"(?<![\w.,])[-+−]?\d+(?:[.,]\d+)*(?:\s?%)?")
+# Number scale words: 651.157.000 may be written '651,16 milyon'.
+SCALES = {"bin": 1e3, "thousand": 1e3, "milyon": 1e6, "million": 1e6, "mn": 1e6, "milyar": 1e9, "billion": 1e9,
+          "mlr": 1e9, "bn": 1e9, "trilyon": 1e12, "trillion": 1e12}
+_S = "|".join(sorted(SCALES, key=len, reverse=True))
+# A percent sign before the number (Turkish: '%20') or after it ('20%') is part of the written number.
+_NUM = re.compile(rf"(?<![\w.,])(?:%\s?)?[-+−]?\d+(?:[.,]\d+)*(?:\s?%|\s(?:{_S})(?![^\W\d_]))?", re.IGNORECASE)
+_SCALE_END = re.compile(rf"\s({_S})$", re.IGNORECASE)
 _YEAR = re.compile(r"^(19|20)\d{2}$")
 
 
+
+
 def _dates_in(text: str) -> list[str]:
-    """Day-precise dates in any of: 2026-08-05, 05.08.2026, 5/8/2026, 5 Ağustos 2026, August 5, 2026."""
-    out = [f"{y}-{m}-{d}" for y, m, d in _ISO.findall(text)]
-    out += [f"{y}-{int(m):02d}-{int(d):02d}" for d, m, y in _TR_DATE.findall(text)]
-    out += [f"{y}-{MONTHS[m.lower()]:02d}-{int(d):02d}" for d, m, y in _DAY_MONTH_YEAR.findall(text)]
-    out += [f"{y}-{MONTHS[m.lower()]:02d}-{int(d):02d}" for m, d, y in _MONTH_DAY_YEAR.findall(text)]
-    return out
-
-
-def future_mentions(text: str, as_of: str | None = None) -> list[str]:
-    """Anything in free text that points after `as_of` (default AS_OF): a date, a month ('Ekim 2026'), a quarter
-    or a year."""
-    as_of = as_of or config.AS_OF
-    found = [d for d in _dates_in(text) if d > as_of]
-    found += [f"{m} {y}" for m, y in _MONTH_YEAR.findall(text) if f"{y}-{MONTHS[m.lower()]:02d}" > as_of[:7]]
-    for y, q in _PERIOD.findall(text):
-        # a quarter ending after AS_OF cannot have been reported by AS_OF (2026/Q3 ends 30 September)
-        if f"{y}-{int(q) * 3:02d}-30" > as_of:
-            found.append(f"{y}/Q{q}")
-    found += [y for y in re.findall(r"\b(20\d{2})\b", _ISO.sub(" ", text)) if y > as_of[:4]]
-    return list(dict.fromkeys(found))
+    """Every day-precise reading of every date in the text (dates.day_dates), in order, without repeats."""
+    return D.day_dates(text)
 
 
 def collect(obj, numbers: list[float], dates: set[str], texts: list[str]) -> None:
@@ -138,11 +118,65 @@ def collect(obj, numbers: list[float], dates: set[str], texts: list[str]) -> Non
             collect(v, numbers, dates, texts)
 
 
+@lru_cache(maxsize=1)
+def _named_numbers() -> re.Pattern | None:
+    """Names that contain a number ('BIST 100'): the number is part of a name, not a claim. Read from the
+    project glossary, the same vocabulary that tells stock codes from other words (entities.py). A Turkish
+    suffix may follow ('BIST 100'e', 'BIST 100ün'); another digit may not ('BIST 1000' is not the name)."""
+    from .entities import glossary_terms
+    names = sorted((t for t in glossary_terms() if re.search(r"\d", t)), key=len, reverse=True)
+    if not names:
+        return None
+    return re.compile(r"(?<!\w)(?:" + "|".join(re.escape(n).replace(r"\ ", r"\s+") for n in names) + r")(?!\d)",
+                      re.IGNORECASE)
+
+
+# The tools' language for a horizon or window in a key: '5d', 'abn_vs_xu100_20d' (one definition, also used to
+# rank what the model is shown: agent.path_preview).
+DAY_HORIZON = re.compile(r"(?:^|_)(\d+)d$")
+
+
+def path_day_counts(path: str) -> set[int]:
+    """Day counts that name a part of an evidence path: 'catchup_study.horizons.5d.hit_rate' -> {5},
+    'windows.20d.most_lagging' -> {20}. The path says WHAT the value is (the 5-day horizon, the 20-day window),
+    so an explanation may name the day count (observed: '5 günlük isabet' refused although the committed path
+    was horizons.5d). A day count is a count: it supports a plain whole number only ('20 gün'), never a
+    percentage or a decimal ('%20' stays unsupported)."""
+    return {int(d) for key, _ in _SEG.findall(path) for d in DAY_HORIZON.findall(key.strip())}
+
+
+def _scripts(text: str) -> dict[str, int]:
+    """Letters of a text by writing system (LATIN, CJK, CYRILLIC, ARABIC, ...), from the Unicode names."""
+    import unicodedata
+    out: dict[str, int] = {}
+    for ch in text:
+        if ch.isalpha():
+            script = unicodedata.name(ch, "UNKNOWN").split()[0]
+            out[script] = out.get(script, 0) + 1
+    return out
+
+
+def check_script(text: str, question: str) -> list[str]:
+    """The explanation is written in the language of the question; what the harness can check without a word
+    list is the writing system (observed: qwen2.5:7b answered a Turkish question in Chinese). A few letters of
+    another script (a symbol, a quoted name) are tolerated."""
+    q, t = _scripts(question), _scripts(text)
+    if not q or not t:
+        return []
+    foreign = {s: n for s, n in t.items() if s not in q}
+    if sum(foreign.values()) > max(3, 0.05 * sum(t.values())):
+        return [f"LANGUAGE_MISMATCH: the explanation is written in {sorted(foreign)} letters; write it in the "
+                f"language of the question ({sorted(q)} letters)"]
+    return []
+
+
 def _strip(text: str) -> str:
-    text = _ISO.sub(" ", text)
-    text = _TR_DATE.sub(" ", text)
-    text = _DAY_MONTH_YEAR.sub(" ", text)
-    text = _MONTH_DAY_YEAR.sub(" ", text)
+    named = _named_numbers()
+    if named is not None:
+        text = named.sub(" ", text)
+    # dates (not their years: a written year is checked as a year) and quarter labels are not numbers
+    for sp in sorted((x for x in D.date_spans(text) if x.kind != "year"), key=lambda x: -x.start):
+        text = text[:sp.start] + " " * (sp.end - sp.start) + text[sp.end:]
     text = _PERIOD.sub(" ", text)
     text = _IDS.sub(" ", text)
     return _LIST_MARK.sub(" ", text)
@@ -163,10 +197,8 @@ def _readings(token: str) -> list[float]:
         thou = "," if dec == "." else "."
         s = t.replace(thou, "")
         if s.count(dec) <= 1:
-            try:
+            with contextlib.suppress(ValueError):
                 out.add(sign * float(s.replace(dec, ".")))
-            except ValueError:
-                pass
     return sorted(out)
 
 
@@ -186,16 +218,67 @@ def _same(a: float, c: float, d: int) -> bool:
 
 def number_supported(token: str, allowed: list[float]) -> bool:
     """A written number matches an allowed value as written, or as a percentage of a fraction (0.125 ->
-    12.5%), at the precision it was written with. '24' does not match 23: integers are exact."""
-    d = _decimals(token)
-    for c in _readings(token):
+    12.5%), or in a scale ('651,16 milyon' = 651157000 rounded to 0.01 million), at the precision it was
+    written with. '24' does not match 23: integers are exact."""
+    m = _SCALE_END.search(token)
+    factor = SCALES[m.group(1).lower()] if m else 1.0
+    num = token[:m.start()] if m else token
+    d = _decimals(num)
+    for c in _readings(num):
         for a in allowed:
-            if _same(a, c, d) or _same(a * 100, c, d):
+            if _same(a / factor, c, d) or (not m and _same(a * 100, c, d)):
                 return True
     return False
 
 
-_TICKER = re.compile(r"\b[A-ZÇĞİÖŞÜ]{4,6}\b")
+
+
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+|\n+")
+
+
+def check_citations(text: str, evidence: dict, question: str, supported_somewhere,
+                    notes: dict[str, list[str]] | None = None) -> list[str]:
+    """A sentence that cites evidence states numbers OF that evidence: each of its numbers must be a value, a
+    call argument or a path day count of an item cited in the same sentence. A sentence without a citation may
+    only repeat numbers of the question. Observed: 'dokunuş sayısı 5'tir (E9)' with E9 = 4 passed, because 5
+    was the value of another item (and a number of the question). Numbers supported by no evidence at all are
+    reported by check_explanation (UNSUPPORTED_NUMBER); `supported_somewhere(token)` tells them apart.
+    notes = {eid: warnings and result notes of the call behind that item}: shown to the model, they may be
+    quoted (observed: 'fewer than 10 trades in folds starting 2025-08-12', quoted from a shown warning, was
+    refused): in a sentence citing an item of that call, or in a sentence without a citation."""
+    notes = notes or {}
+
+    def note_numbers(eids):
+        nn, nd, nt = [], set(), []
+        collect([t for e in eids for t in notes.get(e, [])], nn, nd, nt)
+        return nn
+    q_nums, q_dates, q_texts = [], set(), []
+    collect(question, q_nums, q_dates, q_texts)
+    problems = []
+    for sent in _SENTENCE_END.split(text):
+        toks = [t for t in _tokens(sent + " ") if not _YEAR.match(t)]
+        if not toks:
+            continue
+        cited = [c for c in dict.fromkeys(re.findall(r"\bE\d+\b", sent)) if c in evidence]
+        nums, dates, texts = [], set(), []
+        collect([[evidence[c]["value"], evidence[c]["path"], evidence[c].get("args", {})] for c in cited],
+                nums, dates, texts)
+        days = {d for c in cited for d in path_day_counts(evidence[c]["path"])}
+        note_nums = note_numbers(cited or list(notes))
+        for tok in toks:
+            if not supported_somewhere(tok) and not number_supported(tok, q_nums):
+                continue                                          # reported as UNSUPPORTED_NUMBER
+            if number_supported(tok, note_nums):
+                continue                                          # quoted from a warning or note
+            if cited and ((re.fullmatch(r"\d+", tok) and int(tok) in days) or number_supported(tok, nums)):
+                continue
+            if not cited and number_supported(tok, q_nums):
+                continue                                          # a sentence repeating the question
+            where = f"the evidence cited in this sentence ({', '.join(cited)})" if cited else \
+                "this sentence, which cites no evidence"
+            problems.append(f"CITATION_MISMATCH: {tok} is not a value of {where}; cite the evidence the number "
+                            f"comes from in the same sentence: '{sent.strip()[:80]}'")
+    return problems
 
 
 def check_entities(text: str, known: set[str], support_texts: list[str]) -> list[str]:
@@ -204,7 +287,8 @@ def check_entities(text: str, known: set[str], support_texts: list[str]) -> list
     A list of tickers passed to a call does NOT support a claim about one of them (otherwise 'SOKM lags',
     when the evidence is about MAVI, would pass)."""
     haystack = " ".join(support_texts).upper()
-    bad = [t for t in sorted(set(_TICKER.findall(text)) & known) if not re.search(rf"\b{t}\b", haystack)]
+    from .entities import ticker_like_words                     # the one definition of a stock code
+    bad = [t for t in sorted(set(ticker_like_words(text)) & known) if not re.search(rf"\b{t}\b", haystack)]
     if not bad:
         return []
     allowed = sorted(t for t in known if re.search(rf"\b{t}\b", haystack))
@@ -214,8 +298,11 @@ def check_entities(text: str, known: set[str], support_texts: list[str]) -> list
 
 def check_explanation(text: str, allowed_numbers: list[float], allowed_dates: set[str],
                       evidence_ids: set[str], require_citation: bool = True,
-                      quoted_future: set[str] | frozenset = frozenset(), as_of: str | None = None) -> list[str]:
+                      quoted_future: set[str] | frozenset = frozenset(), as_of: str | None = None,
+                      day_counts: set[int] | frozenset = frozenset()) -> list[str]:
     """Problems that make an explanation unacceptable (empty list = OK).
+
+    day_counts = the day counts of the committed evidence paths (path_day_counts): plain whole numbers only.
 
     as_of = the analysis date of the question (default: the data cut-off AS_OF).
     require_citation=False and quoted_future are only used for an ANALYSIS_UNSAFE conclusion of a question
@@ -229,26 +316,38 @@ def check_explanation(text: str, allowed_numbers: list[float], allowed_dates: se
     unknown = sorted(cited - evidence_ids)
     if unknown:
         problems.append(f"UNKNOWN_EVIDENCE_ID: {unknown} were not committed")
-    for d in _dates_in(text):
-        if d > as_of:
-            if d not in quoted_future:
-                problems.append(f"LOOKAHEAD_DATE: {d} is after the analysis date {as_of}")
-        elif d not in allowed_dates:
-            problems.append(f"UNSUPPORTED_DATE: {d} is not in the committed evidence or the question")
+    for sp in D.date_spans(text):
+        if sp.kind == "year":
+            continue                                   # a written year is checked with the numbers below
+        if sp.days:
+            past = [r for r in sp.days if r <= as_of]
+            if not past:                               # after the analysis date in every reading
+                if not set(sp.days) & set(quoted_future) and sp.text not in quoted_future:
+                    problems.append(f"LOOKAHEAD_DATE: {' / '.join(sp.days)} is after the analysis date {as_of}")
+            elif not set(past) & allowed_dates:
+                problems.append(f"UNSUPPORTED_DATE: {' / '.join(past)} is not in the committed evidence or the "
+                                "question")
+        elif sp.readings and all(a > as_of for a, _ in sp.readings) and sp.text not in quoted_future:
+            problems.append(f"LOOKAHEAD_DATE: '{sp.text}' is after the analysis date {as_of}")
+    for y, q in _PERIOD.findall(text):
+        label = f"{y}/Q{q}"
+        if f"{y}-{int(q) * 3:02d}-30" > as_of and label not in quoted_future:
+            problems.append(f"LOOKAHEAD_DATE: '{label}' is after the analysis date {as_of}")
     allowed_years = {str(int(a)) for a in allowed_numbers if a == int(a)}
-    for m in future_mentions(text, as_of):
-        if not re.match(r"^\d{4}-\d{2}-\d{2}$", m) and m not in quoted_future:   # exact dates: see above
-            problems.append(f"LOOKAHEAD_DATE: '{m}' is after the analysis date {as_of}")
     quoted_years = {q[:4] for q in quoted_future if re.match(r"^\d{4}", q)} | \
         {q for q in quoted_future if re.fullmatch(r"\d{4}", q)}
     quoted_text = " ".join(quoted_future)
     for tok in _tokens(text + " "):
         if _YEAR.match(tok):
-            if tok <= as_of[:4] and tok not in allowed_years and tok != as_of[:4]:
+            if tok > as_of[:4] and tok not in quoted_years:
+                problems.append(f"LOOKAHEAD_DATE: '{tok}' is after the analysis date {as_of}")
+            elif tok < as_of[:4] and tok not in allowed_years:
                 problems.append(f"UNSUPPORTED_NUMBER: {tok}")
             continue
         if quoted_future and (tok in quoted_years or re.search(rf"\b{re.escape(tok)}\b", quoted_text)):
             continue                                              # part of the quoted future date
+        if re.fullmatch(r"\d+", tok) and int(tok) in day_counts:
+            continue                                              # '20 gün' of a committed 20d path
         if not number_supported(tok, allowed_numbers):
             problems.append(f"UNSUPPORTED_NUMBER: {tok} is not in the committed evidence (tools calculate; "
                             "do not derive or round differently)")
@@ -264,8 +363,8 @@ def describe(tool: str, args: dict, path: str) -> str:
     if isinstance(strat, dict):
         who.update({k: strat[k] for k in ("type", "sector", "tickers", "ticker", "event", "pattern") if k in strat})
     segs = []
-    for key, sel in _SEG.findall(path):
-        key, sel = key.strip(), sel.strip()
+    for raw_key, raw_sel in _SEG.findall(path):
+        key, sel = raw_key.strip(), raw_sel.strip()
         if key:
             segs.append(key.replace("_", " "))
         elif sel:

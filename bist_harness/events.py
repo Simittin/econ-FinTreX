@@ -66,17 +66,27 @@ def add_context(ind: pd.DataFrame, market: pd.DataFrame | None, cfg: dict) -> pd
     out["kama_state"] = np.where(out["kama_slope_5"] > band, "RISING",
                                  np.where(out["kama_slope_5"] < -band, "FALLING", "FLAT"))
     if market is not None and len(market):
-        mc = market["close"].reindex(out.index).ffill()
-        m_sma50 = market["close"].rolling(50, min_periods=50).mean().reindex(out.index).ffill()
-        m_ret = market["close"].pct_change(fill_method=None)
-        m_vol = (m_ret.rolling(20, min_periods=20).std() * np.sqrt(252))
-        m_vol_med = m_vol.rolling(250, min_periods=60).median()
-        out["market_trend"] = np.where(mc > m_sma50, "XU100_UP", "XU100_DOWN")
-        out.loc[m_sma50.isna(), "market_trend"] = None
-        vol_ok = m_vol.reindex(out.index).ffill()
-        med_ok = m_vol_med.reindex(out.index).ffill()
-        out["vol_regime"] = np.where(vol_ok > med_ok, "HIGH_VOL", "LOW_VOL")
-        out.loc[med_ok.isna(), "vol_regime"] = None
+        reg = market_regimes(market, out.index)
+        out["market_trend"], out["vol_regime"] = reg["market_trend"], reg["vol_regime"]
+    return out
+
+
+def market_regimes(market: pd.DataFrame, index: pd.DatetimeIndex) -> pd.DataFrame:
+    """Causal XU100 regime of every date in `index` (doc sections 12-13: results by market regime):
+    market_trend = XU100 close above / below its 50-day average; vol_regime = 20-day volatility above / below
+    its own 250-day median. Only data up to each date is used. One definition for every research tool."""
+    mc = market["close"].reindex(index).ffill()
+    m_sma50 = market["close"].rolling(50, min_periods=50).mean().reindex(index).ffill()
+    m_ret = market["close"].pct_change(fill_method=None)
+    m_vol = (m_ret.rolling(20, min_periods=20).std() * np.sqrt(252))
+    m_vol_med = m_vol.rolling(250, min_periods=60).median()
+    out = pd.DataFrame(index=index)
+    out["market_trend"] = np.where(mc > m_sma50, "XU100_UP", "XU100_DOWN")
+    out.loc[m_sma50.isna(), "market_trend"] = None
+    vol_ok = m_vol.reindex(index).ffill()
+    med_ok = m_vol_med.reindex(index).ffill()
+    out["vol_regime"] = np.where(vol_ok > med_ok, "HIGH_VOL", "LOW_VOL")
+    out.loc[med_ok.isna(), "vol_regime"] = None
     return out
 
 

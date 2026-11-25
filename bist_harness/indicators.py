@@ -142,8 +142,19 @@ def ichimoku(df: pd.DataFrame, tenkan=9, kijun=26, senkou=52) -> pd.DataFrame:
 
 
 def calculate_indicators(df: pd.DataFrame, config: dict | None = None) -> pd.DataFrame:
-    """Return df with all indicator columns appended."""
-    cfg = {**DEFAULT_CONFIG, **(config or {})}
+    """Return df with all indicator columns appended. Unknown config keys are an error listing the valid ones
+    (never silently ignored: {'indicators': [...]} used to be accepted and changed nothing)."""
+    unknown = sorted(set(config or {}) - set(DEFAULT_CONFIG))
+    if unknown:
+        raise ValueError(f"unknown indicator setting(s) {unknown}; the settings are the indicator lengths "
+                         f"{DEFAULT_CONFIG} (all indicators are always computed)")
+    for k, v in (config or {}).items():
+        d = DEFAULT_CONFIG[k]
+        n = len(d) if isinstance(d, tuple) else 1
+        got = len(v) if isinstance(v, (list, tuple)) else 1
+        if got != n or not all(isinstance(x, (int, float)) and x > 0 for x in (v if isinstance(v, (list, tuple)) else [v])):
+            raise ValueError(f"indicator setting '{k}' needs {n} positive number(s) like {d}, got {v}")
+    cfg = {**DEFAULT_CONFIG, **{k: tuple(v) if isinstance(v, list) else v for k, v in (config or {}).items()}}
     out = df.copy()
     c = out["close"]
     for n in cfg["sma"]:

@@ -13,7 +13,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from .. import config
-from .states import DEFAULT_DB
+from .states import DEFAULT_DB, SESSION_TOOLS
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
@@ -36,7 +36,6 @@ CREATE TABLE IF NOT EXISTS conclusion_attempts (
 """
 
 
-SESSION_TOOLS = {"build_evidence_bundle"}
 
 
 def now() -> str:
@@ -52,9 +51,9 @@ def code_version() -> str:
     root = config.ROOT
     try:
         rev = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=root, capture_output=True, text=True,
-                             timeout=5).stdout.strip()
+                             timeout=5, check=False).stdout.strip()
         dirty = subprocess.run(["git", "status", "--porcelain", "--", "bist_harness", "config"], cwd=root,
-                               capture_output=True, text=True, timeout=5).stdout.strip()
+                               capture_output=True, text=True, timeout=5, check=False).stdout.strip()
         return f"{rev}{'+dirty' if dirty else ''}" or "unknown"
     except (OSError, subprocess.SubprocessError):
         return "unknown"
@@ -110,7 +109,7 @@ class Store:
     def log_evidence(self, sid: str, item: dict):
         self.db.execute("INSERT INTO evidence VALUES (?,?,?,?,?,?,?)",
                         (sid, item["eid"], item["call_id"], item["tool"], item["path"], dumps(item["value"]),
-                         item.get("label", "")))
+                         item.get("meaning", "")))          # the 'label' column holds the harness meaning
         self.db.commit()
 
     def log_attempt(self, sid: str, attempt: int, action, explanation, accepted: bool, problems: list):
@@ -135,17 +134,21 @@ class Store:
         return [dict(r) for r in self.db.execute("SELECT * FROM steps WHERE session_id = ? ORDER BY seq", (sid,))]
 
     def past_cases(self, tickers: list[str], exclude: str, limit: int = 3) -> list[dict]:
-        """Episodic memory: earlier closed AND reviewed analyses of the same tickers (state -> action -> human
-        decision), newest first. Aborted or unreviewed runs carry no human judgement and are left out."""
+        """Episodic memory: earlier closed analyses of the same tickers REVIEWED BY A HUMAN (doc section 24:
+        state -> evidence -> action -> human decision), newest first. Aborted, unreviewed and automatically
+        reviewed (experiment) runs carry no human judgement and are left out (observed: an auto-reviewed run fed
+        into the next run's prompt and changed its answer). No wall-clock date is shown: it lies after the
+        analysis date and would make the same question's input depend on when it is asked."""
         out = []
         rows = self.db.execute("SELECT id, created_at, question, universe, action, gate, review_decision, "
                                "review_action, review_reason FROM sessions WHERE closed_at IS NOT NULL AND id != ? "
-                               "AND review_decision IN ('ACCEPT', 'MODIFY', 'REJECT') ORDER BY created_at DESC",
+                               "AND review_decision IN ('ACCEPT', 'MODIFY', 'REJECT') AND COALESCE(reviewer, '') != 'auto-experiment' "
+                               "ORDER BY created_at DESC",
                                (exclude,))
         for r in rows:
             uni = json.loads(r["universe"] or "{}")
             if set(uni.get("tickers", [])) & set(tickers):
-                out.append({"analysis_id": r["id"], "date": r["created_at"][:10], "question": r["question"][:160],
+                out.append({"analysis_id": r["id"], "question": r["question"][:160],
                             "action": r["action"], "gate": r["gate"], "human_review": r["review_decision"],
                             "human_action": r["review_action"], "human_reason": r["review_reason"]})
             if len(out) >= limit:
@@ -172,11 +175,16 @@ def load_bundle(analysis_id: str, db_path: str | Path | None = None) -> dict:
         s = st.session(analysis_id)
         if s is None:
             raise ValueError(f"unknown analysis id '{analysis_id}'")
-        ev = st.evidence(analysis_id)
+        from .evidence import describe
+        ev, calls = st.evidence(analysis_id), st.calls(analysis_id)
+        args = {c["call_id"]: json.loads(c["args"]) if c["args"] else {} for c in calls}
         return {"analysis_id": analysis_id, "question": s["question"], "state": s["state"],
-                "observed_context": observed_summary(st.calls(analysis_id)),
+                "observed_context": observed_summary(calls),
+                # meaning: rebuilt by the harness from the call and the path, also for older logs whose
+                # 'label' column may hold a model-written label
                 "committed_evidence": [{"eid": e["eid"], "call_id": e["call_id"], "tool": e["tool"],
-                                        "path": e["path"], "value": json.loads(e["value"]), "label": e["label"]}
+                                        "path": e["path"], "value": json.loads(e["value"]),
+                                        "meaning": describe(e["tool"], args.get(e["call_id"], {}), e["path"])}
                                        for e in ev],
                 "action": s["action"], "gate": s["gate"], "human_review": s["review_decision"]}
     finally:

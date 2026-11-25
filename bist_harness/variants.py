@@ -204,7 +204,7 @@ def compare_variants(base: dict, start=None, end=None) -> dict:
             warnings.append(f"FEW_TRADES_VARIANT_{v}: only {r['n_trades']} completed trades; "
                             "a high return from so few trades is not reliable")
     best = max(rows, key=lambda x: (x["n_trades"] >= config.MIN_EVENTS_WARNING, x["cumulative_return"]))
-    return {"base": spec, "period": [str(start.date()), str(end.date())], "cost_scenario": config.BASE_COST,
+    return {"spec": spec, "period": [str(start.date()), str(end.date())], "cost_scenario": config.BASE_COST,
             "hold_days": hold, "variants": rows, "funnel": funnel,
             "best_with_enough_trades": best["variant"] if best["n_trades"] >= config.MIN_EVENTS_WARNING else None,
             "notes": ["each variant adds one evidence layer to the previous one; all filters use only information "

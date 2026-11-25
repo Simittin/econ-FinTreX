@@ -115,3 +115,16 @@ def test_tool_descriptions_list_the_allowed_values():
         assert p in tools.test_weekday_pattern.__doc__
     assert "Bankacilik" in tools.rank_sector_relative_strength.__doc__
     assert sum(len(f.__doc__) for f in tools.REGISTRY.values()) / 4 < 2500      # small local model budget
+
+
+def test_catchup_study_measures_the_backtested_rule():
+    """The study used to run with default settings whatever the backtest's rule was: a backtest without the
+    strong-sector condition was judged by a study with it, and a 15-day hold by the 10-day horizon."""
+    from bist_harness import tools
+    a = tools.run_backtest({"type": "sector_catchup", "sector": "Perakende", "hold": 15,
+                            "require_strong_sector": False}, walk_forward_folds=0)
+    b = tools.run_backtest({"type": "sector_catchup", "sector": "Perakende", "hold": 15}, walk_forward_folds=0)
+    assert "15d" in a["catchup_study"]["horizons"] and a["hold_days"] == 15
+    na = a["catchup_study"]["horizons"]["15d"]["n_complete"]
+    nb = b["catchup_study"]["horizons"]["15d"]["n_complete"]
+    assert na >= nb and na != nb                              # without the condition there are more laggard events

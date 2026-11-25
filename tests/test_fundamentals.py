@@ -122,3 +122,24 @@ def test_q4_growth_is_full_year_and_not_compared_with_quarters():
     assert pd.isna(c.at["2025/Q4", "nii_growth_yoy_qoq_change"])      # Q3 quarter vs Q4 full year
     assert pd.isna(c.at["2026/Q1", "nii_growth_yoy_qoq_change"])      # Q4 full year vs Q1 quarter
     assert pd.notna(c.at["2025/Q4", "nii_growth_yoy_yoy_change"])     # Q4 vs Q4: same basis
+
+
+def test_fundamental_reaction_split_by_technical_state():
+    """Doc section 14: compare improving quarters with weak technical states and vice versa. The state is the
+    Supertrend direction at the last close BEFORE publication, computed from bars up to that day only."""
+    import pandas as pd
+    from bist_harness.data import get_stock_history
+    from bist_harness.fundamentals import fundamental_reaction_study, technical_state_at
+    from bist_harness.indicators import supertrend
+    st = fundamental_reaction_study("EREGL")
+    q = st["quarters"]
+    assert set(q["technical_state"].dropna()) <= {"TECH_STRONG", "TECH_WEAK"}
+    cross = st["fundamental_x_technical"]
+    assert sum(v["n_quarters"] for v in cross.values()) == q["technical_state"].notna().sum()
+    for key, v in cross.items():
+        label, tech = key.split("&")
+        assert set(v["periods"]) == set(q[(q["label"] == label) & (q["technical_state"] == tech)]["period"])
+    px = get_stock_history("EREGL", warmup=True)
+    for b in q["base_day"].dropna().tail(3):                              # causal: future bars change nothing
+        cut = supertrend(px.loc[:pd.Timestamp(b)])["supertrend_dir"].iloc[-1]
+        assert technical_state_at("EREGL", [b])[0] == {1.0: "TECH_STRONG", -1.0: "TECH_WEAK"}[cut]

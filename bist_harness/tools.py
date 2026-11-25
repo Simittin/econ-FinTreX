@@ -219,6 +219,8 @@ def test_weekday_pattern(ticker: str, pattern: str, in_sample_start: str | None 
                          out_sample_end: str | None = None, n_patterns_tested: int = 1) -> dict:
     """Weekday / multi-day pattern test: occurrences, conditional vs unconditional returns, binomial and
     t-test p-values, cost-adjusted mean, separately in-sample and out-of-sample, plus a stability verdict.
+    by_regime: the same rates when XU100 is rising / falling and in high / low volatility, and whether the
+    edge holds in every regime (stable_across_regimes).
     If only the out-of-sample start is given, the in-sample period ends the day before it."""
     from .patterns import test_weekday_pattern as _t
 
@@ -287,7 +289,9 @@ def calculate_fundamental_change(ticker: str, start: str | None = None, end: str
                                  horizons: list[int] | None = None) -> dict:
     """QoQ / YoY changes of quarterly metrics for reports published in [start, end]; IMPROVING /
     NOT_IMPROVING / UNDETERMINED label per quarter; post-disclosure 1/5/20-day returns and abnormal returns
-    vs XU100 and the sector peer basket; comparison of improving vs other quarters (association only)."""
+    vs XU100 and the sector peer basket; comparison of improving vs other quarters (association only);
+    fundamental_x_technical: the same reaction split by the Supertrend state before publication
+    (e.g. IMPROVING&TECH_WEAK = improving quarter while the stock was technically weak)."""
     from .fundamentals import (IMPROVEMENT_RULES, calculate_fundamental_change as _c, fundamental_reaction_study,
                                get_fundamental_metrics as _g)
 
@@ -311,7 +315,7 @@ def calculate_fundamental_change(ticker: str, start: str | None = None, end: str
         if include_price_reaction:
             st = fundamental_reaction_study(ticker, s, e, hz)
             q = st.pop("quarters")
-            cols = ["period", "label", "reason", "event_day", "base_day"]
+            cols = ["period", "label", "reason", "event_day", "base_day", "technical_state"]
             for h in hz:
                 cols += [f"ret_{h}d", f"abn_vs_xu100_{h}d", f"abn_vs_peers_{h}d", f"complete_{h}d"]
             cols.append(f"end_day_{max(hz)}d")
@@ -320,6 +324,7 @@ def calculate_fundamental_change(ticker: str, start: str | None = None, end: str
             out["peers"] = st["peers"]
             out["quarters"] = q[[c for c in cols if c in q.columns]]
             out["group_comparison"] = st["groups"]
+            out["fundamental_x_technical"] = st["fundamental_x_technical"]
             out["counts"] = st["counts"]
             out["causality_note"] = st["causality_note"]
             out["warnings"] = st["warnings"]
@@ -397,8 +402,16 @@ def run_backtest(strategy: dict, start: str | None = None, end: str | None = Non
         res["trades_sample"] = (done[["ticker", "signal_date", "entry_date", "exit_date", "gross_return"]].tail(10)
                                 if len(done) else [])
         if strategy.get("type") == "sector_catchup":
-            study = laggard_catchup_study(strategy.get("sector"), strategy.get("tickers"), strategy.get("window", 20),
-                                          strategy.get("lag_threshold", -0.05), start=s, end=e)
+            # the study measures exactly the rule that was backtested: same settings (defaults from the strategy
+            # definition), and the holding period is one of its horizons. Before, it always used the defaults:
+            # a backtest without the strong-sector condition was judged by a study with it, and a 15-day hold by
+            # the 10-day result.
+            from .strategies import STRATEGY_TYPES
+            spec = {**STRATEGY_TYPES["sector_catchup"]["optional"], **strategy}
+            study = laggard_catchup_study(spec.get("sector"), spec.get("tickers"), spec["window"],
+                                          spec["lag_threshold"], forward=tuple(sorted({5, 10, 20, int(spec["hold"])})),
+                                          start=s, end=e, require_strong_sector=spec["require_strong_sector"],
+                                          only_worst=spec["only_worst"], episode_gap=spec["episode_gap"])
             study.pop("events")
             res["catchup_study"] = study
         return res
@@ -428,6 +441,187 @@ def build_evidence_bundle(analysis_id: str) -> dict:
 
 
 # ----------------------------------------------------------------------------- tool descriptions
+def condition_names() -> list[str]:
+    """Every condition a tool accepts: a basic condition name or two joined with ' & '."""
+    from .events import BASIC_CONDITIONS
+    return BASIC_CONDITIONS + [f"{a} & {b}" for i, a in enumerate(BASIC_CONDITIONS) for b in BASIC_CONDITIONS[i + 1:]]
+
+
+def metric_names(tickers=None) -> list[str]:
+    """Metric columns available for these companies (union; banks and industrials differ)."""
+    from .fundamentals import get_fundamental_metrics as _g
+    out = set()
+    for t in tickers or []:
+        try:
+            df = _g(t)
+        except Exception:                                    # unknown stock: the gate handles it
+            continue
+        out |= {c for c in df.columns if c not in _NOT_METRICS}
+    return sorted(out)
+
+
+def param_choices(tickers=None) -> dict[str, list[str]]:
+    """THE closed sets of tool parameters, generated from the code's constants and the data. One source for
+    the tool descriptions, the model's output schema and the tests, so the three can never disagree.
+    `tickers` (the selected universe) narrows company-dependent sets such as metric names."""
+    from .events import EVENT_FAMILIES
+    from .macro import FX_SERIES
+    from .news import CATEGORIES
+    from .sector import sector_names
+    out = {"sector": sector_names(), "event": sorted(EVENT_FAMILIES), "conditions": condition_names(),
+           "condition": condition_names(), "index": [config.INDEX_SYMBOL.removesuffix(".IS")],
+           "fx": list(FX_SERIES), "categories": list(CATEGORIES)}
+    metrics = metric_names(tickers)
+    if metrics:
+        out["metrics"] = metrics
+    return out
+
+
+def _pattern_grammar():
+    from .patterns import pattern_schema
+    return pattern_schema()
+
+
+# Parameters whose valid values are a small language rather than a list: a JSON schema generated from the
+# parser's own grammar (enforced by the model's constrained output, like the closed sets).
+PARAM_GRAMMARS = {"pattern": _pattern_grammar}
+
+# Parameters the harness (configurations C-E) does not give to the model at all. The tools keep them (MCP raw
+# tools, configuration B, research use). Indicator definitions are fixed by the document's standard settings:
+# the model changing them (observed: Bollinger window 2, Ichimoku with 10 values) means "wrong parameters" in
+# the evaluation and opens data mining over settings.
+HIDDEN_FROM_MODEL = {"config_overrides": "indicator settings are fixed (indicators.DEFAULT_CONFIG)"}
+
+# Parameters that are deliberately NOT a closed set, with the reason. Every tool parameter must be either in
+# param_choices or here (tests/test_schema.py): a new parameter forces this decision instead of being forgotten.
+OPEN_PARAMS = {
+    "ticker": "an unknown stock must reach the risk gate (ANALYSIS_UNSAFE), so it cannot be restricted",
+    "tickers": "same as ticker",
+    # dates: closed to the question's dates when it names any (AnalysisSession.tool_dates), free otherwise
+    "start": "date", "end": "date", "date": "date",
+    "in_sample_start": "date", "in_sample_end": "date", "out_sample_start": "date", "out_sample_end": "date",
+    "metrics": "closed per company once a universe is selected (param_choices(tickers)); open before that",
+    "windows": "trading-day lengths (integers)", "horizons": "trading-day lengths (integers)",
+    "last_n": "integer", "top_n": "integer", "tolerance": "number", "n_patterns_tested": "integer",
+    "walk_forward_folds": "integer", "include_price_reaction": "boolean", "needs_fundamentals": "boolean",
+    "needs_macro": "boolean", "bundle": "object built from the selected universe",
+    "strategy": "a JSON schema per strategy type (harness.agent.strategy_schema)",
+    "analysis_id": "an id created by the harness",
+    "topic": "free text matched in the KAP disclosures (news.query_news)",
+    "include_routine": "boolean", "include_related": "boolean", "limit": "integer (at most 30)",
+    "source_id": "speech sources: closed once the speech layer is connected",
+}
+
+
+# ----------------------------------------------------------------------------- what each output means
+# Declared next to the tools: which fields of a tool's output are its RESULTS (offered first to the model as
+# evidence), how many preview lines it gets, and which keys are settings or echoes rather than results.
+# A new analysis tool must declare its result fields here; tests/test_visibility.py checks on real outputs
+# that every declared result field present in an output is offered to the model.
+# Lines of PATHS per tool (answering tools first) and keys that are never useful evidence. The whole PATHS block
+# is also capped: a small model with an 8k context loses the function-call format when the prompt overflows
+# (observed with qwen2.5:7b at ~6.6k tokens of PATHS).
+PREVIEW_LINES = {"run_backtest": 30, "rank_sector_relative_strength": 16, "detect_reversal_events": 20,
+              "test_weekday_pattern": 18, "calculate_fundamental_change": 30, "get_fundamental_metrics": 18,
+              "calculate_indicators": 10, "get_macro_context": 8, "find_support_resistance": 8,
+              "get_stock_history": 4, "get_index_history": 4, "get_news_events": 16}
+NOISE_KEYS = {"money", "execution", "spec", "trades_sample", "members", "sources", "config", "weekday_table",
+              "incomplete_dates", "episode_dates", "counting_rule", "success_rule", "rule", "notes", "change_rule",
+              "causality_note", "units", "source", "interpretation_rule", "multiple_testing_note", "last_bars",
+              "cost_assumptions_per_side", "improvement_rule", "growth_basis_note", "growth_basis", "peers_list"}
+# Text the model must READ but cannot commit as evidence: every warning (also nested, e.g. a condition with few
+# events) and the notes that qualify a result (keys ending in '_note': multiple testing, causality). They are
+# listed under their call in PATHS and again when the explanation is written (observed: the warnings were at the
+# end of a long output and cut, so 'olay sayısı az' and the out-of-sample sample size never reached the model).
+NOTE_SUFFIX = "_note"
+
+
+def note_texts(output: dict) -> list[tuple[str, str]]:
+    """(where, text) of every warning (at any depth) and result note of a tool output, in full."""
+    found: list[tuple[str, str]] = []
+
+    def walk(x, p):
+        if isinstance(x, dict):
+            for k, v in x.items():
+                where = f"{p}.{k}" if p else str(k)
+                if k == "warnings" and isinstance(v, list):
+                    found.extend((p, str(w)) for w in v)
+                elif k.endswith(NOTE_SUFFIX) and isinstance(v, str):
+                    found.append((p, f"{k}: {v}"))
+                else:
+                    walk(v, where)
+        elif isinstance(x, list):
+            for v in x:
+                walk(v, p)
+    walk(output, "")
+    return found
+
+
+def output_notes(output: dict, limit: int = 8, chars: int = 320) -> list[str]:
+    """Warnings (at any depth, with where they come from) and result notes of a tool output; a warning code that
+    repeats is listed once with its count ('OUTLIER_DOMINATES x5: ...')."""
+    found = note_texts(output)
+    # group by the warning code ('SMALL_SAMPLE: only 5 ...'), keeping WHERE each one comes from: two conditions
+    # with few events are two facts the explanation needs (observed: grouped to one line, the second was lost)
+    groups: dict[str, list[str]] = {}
+    for where, text in dict.fromkeys(found):
+        code, _, detail = text.partition(":")
+        groups.setdefault(code.strip(), []).append(f"{where}: {detail.strip()}" if where else detail.strip())
+    out = []
+    for code, items in groups.items():
+        if not any(items):
+            out.append(code[:chars])
+            continue
+        shown = "; ".join(items[:3]) + ("; ..." if len(items) > 3 else "")
+        out.append((f"{code}: {shown}" if len(items) == 1 else f"{code} x{len(items)}: {shown}")[:chars])
+    return out[:limit]
+
+
+# Envelope keys of every tool output (tools._wrap), not results.
+ENVELOPE_KEYS = {"tool", "inputs", "as_of", "warnings"}
+
+# The fields that carry each tool's RESULT, shown first in PATHS (tool-level knowledge, not tied to a question).
+# Without this, shallow but secondary fields crowd out the answer (observed: the catch-up hit rate of a
+# sector_catchup backtest was never shown, the model committed the XU100 difference instead).
+RESULT_FIELDS = {
+    "run_backtest": [r"^catchup_study\.horizons\.\w+\.(hit_rate_outperformed_peers|gap_closed_rate|n_complete|"
+                     r"false_positive_rate|mean_relative_return)$", r"^variants\[.*\]\.(n_trades|cumulative_return|win_rate|vs_xu100)$", r"^best_with_enough_trades",
+                     r"^n_trades$", r"^scenarios\.base\.(cumulative_return|win_rate|sharpe|max_drawdown|"
+                     r"excess_vs_policy_rate|real_return)$", r"^benchmark_difference_vs_xu100_base_cost$",
+                     r"^difference_vs_policy_rate_base_cost$", r"^walk_forward\.folds_beating"],
+    "rank_sector_relative_strength": [r"most_lagging$", r"sector_median_return$", r"sector_strong$",
+                                      r"\.(lag_vs_sector_median|is_laggard|return)$", r"xu100_return$"],
+    # doc sections 8 and 13: event count, bounce/failure count, reversal strength over 1/3/5/10 days, single vs
+    # combined conditions, events whose forward window is not complete yet
+    "detect_reversal_events": [r"^n_episodes$", r"^n_event_days$", r"^conditions\.ALL\.(success_rate_5d|success_5d|"
+                               r"failure_5d|n_complete|n_incomplete|mean_strength_5d)$", r"^expected_direction$",
+                               r"^conditions\.[^.]+\.(success_rate_5d|n_complete)$",
+                               r"^conditions\.ALL\.horizons\.\w+\.mean_reversal_strength$"],
+    "test_weekday_pattern": [r"^verdict$", r"^periods\.\w+\.(p_outcome_given_condition|p_outcome_unconditional|"
+                             r"binomial_p_value|n_condition|cond_mean_hold_return|cond_median_hold_return|"
+                             r"uncond_mean_hold_return|uncond_median_hold_return)$", r"net_mean_after_costs\.base$",
+                             r"^significance_level_used$",
+                             r"^periods\.\w+\.by_regime\.(stable_across_regimes|\w+\.(edge|p_outcome_given_condition|"
+                             r"n_condition))$"],
+    "calculate_fundamental_change": [r"^company_type$", r"^counts\.", r"^quarters\[.*\]\.label$",
+                                     r"^changes\[.*\]\.(?!publish_ts)\w+$",
+                                     r"^group_comparison\.\w+\.abn_vs_(xu100|peers)_\d+d\.mean$",
+                                     r"^quarters\[.*\]\.abn_vs_(xu100|peers)_\d+d$",
+                                     r"^fundamental_x_technical\.[^.]+\.abn_vs_xu100_\d+d\.mean$",
+                                     r"^quarters\[.*\]\.event_day$",       # incomplete horizons: a warning
+                                     r"^quarters\[.*\]\.technical_state$"],
+    "get_fundamental_metrics": [r"^company_type$", r"^quarters\["],
+    "calculate_indicators": [r"^states\.", r"^price_vs\.", r"^values\.(rsi|close|kama|supertrend|bb_lower|bb_upper)$"],
+    "get_macro_context": [r"change_pct$", r"latest_yoy_inflation$", r"policy_rate\.at_period_end$",
+                          r"fed_target_range\.at_period_end", r"real_policy_rate",
+                          r"fx_stock_relationship\.(same_period|next_period)\.(correlation|p_value)$"],
+    "find_support_resistance": [r"^levels\[[^\]]+\]\.(type|touch_count|strength|distance_pct)$", r"^last_close$"],
+    "get_news_events": [r"^n_events$", r"^counts_by_category\.", r"^events\[.*\]\.(category|summary|title)$"],
+    "get_stock_history": [r"^period_return$", r"^last_close$", r"^(first|last)_date$"],
+    "get_index_history": [r"^period_return$", r"^last_close$"],
+}
+
+
 def _describe() -> None:
     """Append the allowed values to the tool descriptions the model sees, generated from the code's own
     constants so that the descriptions can never drift from what the tools accept."""
@@ -437,6 +631,7 @@ def _describe() -> None:
     from .strategies import STRATEGY_TYPES
     from .news import CATEGORIES as NEWS_CATEGORIES
 
+    ch = param_choices()
     dates = f"Dates are YYYY-MM-DD; nothing after {config.AS_OF} is used (later dates are clamped and reported)."
     sectors = f"sector: a group {sorted(build_sector_peer_groups())}, a sector label (e.g. 'Banking', 'Çimento') " \
               "or a member ticker; or give `tickers` explicitly."
@@ -447,7 +642,7 @@ def _describe() -> None:
     specs = "; ".join(f"{k}: required {v['required']}, optional {v['optional']}" for k, v in STRATEGY_TYPES.items())
     extra = {
         "get_stock_history": dates,
-        "get_index_history": dates + " index: 'XU100' (only benchmark in the snapshot).",
+        "get_index_history": dates + f" index: {ch['index']} (only benchmark in the snapshot).",
         "calculate_indicators": dates,
         "detect_reversal_events": f"{events} {conds} Default: all standard conditions. {dates}",
         "find_support_resistance": dates,
@@ -457,7 +652,7 @@ def _describe() -> None:
                                    + dates,
         "calculate_fundamental_change": "metrics: optional; default = the two metrics of the company's "
                                         "improving-quarter rule. " + dates,
-        "get_macro_context": "ticker: optional, adds the FX-vs-stock relationship; fx: 'usdtry' or 'eurtry'. " + dates,
+        "get_macro_context": f"ticker: optional, adds the FX-vs-stock relationship; fx: one of {ch['fx']}. " + dates,
         "run_backtest": f"strategy = {{'type': ..., ...}}; {specs}. For technical_event: {events} condition: one "
                         f"name or names joined with '&' from {BASIC_CONDITIONS}; variant 'A'..'E' adds evidence "
                         "layers (B sector, C fundamentals, D macro, E news). {'type': 'variants', 'base': "

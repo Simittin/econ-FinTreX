@@ -442,6 +442,8 @@ def classify_quarter_improvement(ticker: str, start=None, end=None) -> pd.DataFr
 
 
 def fundamental_reaction_study(ticker: str, start=None, end=None, horizons=(1, 5, 20)) -> dict:
+    from .strategies import positive_days
+    horizons = positive_days("horizons", horizons)
     """Do IMPROVING quarters show different post-disclosure abnormal returns than the others?
 
     Descriptive comparison only: small groups and single outliers are flagged; no causal claim.
@@ -471,10 +473,38 @@ def fundamental_reaction_study(ticker: str, start=None, end=None, horizons=(1, 5
         out["groups"][label] = grp
         if len(g) < 5:
             out["warnings"].append(f"SMALL_GROUP: {label} has only {len(g)} quarter(s)")
+    df["technical_state"] = technical_state_at(ticker, df["base_day"])
+    out["fundamental_x_technical"] = _cross_with_technical(df, horizons)
     incomplete = [f"{r.period} {h}d" for r in df.itertuples() for h in horizons if not getattr(r, f"complete_{h}d")]
     if incomplete:
         out["warnings"].append(f"INCOMPLETE_HORIZONS (window ends after the period end): {incomplete}")
     out["quarters"] = df
+    return out
+
+
+TECH_STATES = {1.0: "TECH_STRONG", -1.0: "TECH_WEAK"}
+
+
+def technical_state_at(ticker: str, days) -> list[str | None]:
+    """Technical state of the stock at each day: Supertrend direction (doc section 7, 'Trend State'),
+    TECH_STRONG = bullish, TECH_WEAK = bearish. Read at the base day = the last close BEFORE publication,
+    and Supertrend uses only bars up to that day, so the state was known when the report came out."""
+    from .indicators import supertrend
+    d = supertrend(get_stock_history(ticker, warmup=True))["supertrend_dir"]
+    return [None if pd.isna(b) else TECH_STATES.get(d.asof(pd.Timestamp(b))) for b in days]
+
+
+def _cross_with_technical(df: pd.DataFrame, horizons) -> dict:
+    """Doc section 14: 'comparison of positive fundamental surprises with weak technical states, and vice
+    versa'. Abnormal return vs XU100 for every (quarter label, technical state) pair; descriptive only."""
+    out = {}
+    for (label, tech), g in df.dropna(subset=["technical_state"]).groupby(["label", "technical_state"]):
+        row = {"n_quarters": int(len(g)), "periods": g["period"].tolist()}
+        for h in horizons:
+            v = g.loc[g[f"complete_{h}d"].astype(bool), f"abn_vs_xu100_{h}d"].dropna().astype(float)
+            row[f"abn_vs_xu100_{h}d"] = {"n": int(len(v)), "mean": round(float(v.mean()), 5) if len(v) else None,
+                                         "positive": int((v > 0).sum())}
+        out[f"{label}&{tech}"] = row
     return out
 
 

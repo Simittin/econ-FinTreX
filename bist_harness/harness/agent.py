@@ -24,12 +24,12 @@ import urllib.request
 from pathlib import Path
 
 from .. import config, tools
-from .session import AnalysisSession, _clean_args
-from .states import ACTIONS, DEFAULT_DB, MANDATORY, HarnessConfig
+from . import evidence as E
+from ..tools import ENVELOPE_KEYS, NOISE_KEYS, PREVIEW_LINES, RESULT_FIELDS, output_notes
+from .session import DATE_PARAMS, AnalysisSession
+from .states import (ACTIONS, DEFAULT_DB, NOT_EVIDENCE_TOOLS, NOT_IN_UNIVERSE, STATE_TOOLS, STATES,
+                     HarnessConfig)
 
-STUCK_PATIENCE = 4
-CALLS_PER_STATE = 3           # successful tool calls per state before the runner moves on (grows with tickers)
-from .store import dumps
 
 ROLES = {
     "ORCHESTRATOR": ("Financial Orchestrator Agent",
@@ -67,8 +67,13 @@ ACTION_DOCS = {
                "(`reason` required when skipping). Mandatory states cannot be skipped. From BUILD_EVIDENCE.."
                "RUN_BACKTEST you may go back to an analysis state.",
     "select_universe": "Choose the focus `tickers` (list) and/or a `sector`. `end` = the date the question asks about "
-                       f"(YYYY-MM-DD, at most {config.AS_OF}). Leave `start` empty: statistics and backtests need the "
-                       "full history (a '20-day window' is a tool parameter, not the analysis period). Call it once.",
+                       f"(YYYY-MM-DD, at most {config.AS_OF}). When the question writes dates, declare them instead "
+                       "in `question_dates` (one {quote, first_day, last_day} per date) with `date_role` (AS_OF, "
+                       "SINCE or DURING); the harness checks them and sets the period. Leave `start` empty: "
+                       "statistics and backtests need the full history (a "
+                       "'20-day window' is a tool parameter, not the analysis period). A question about stocks needs "
+                       f"no sector. Only if the question asks about a SECTOR that is not in the list: "
+                       f"sector='{NOT_IN_UNIVERSE}'. Call it once.",
     "plan_analysis": "Plan the analysis once, right after select_universe: `states` = ONLY the optional analysis "
                      "states this question needs; the others are skipped. CALCULATE_TECHNICALS: indicator values "
                      "and support/resistance on a date. RUN_SECTOR_RELATIVE_ANALYSIS: sector lag and ranking. "
@@ -79,7 +84,7 @@ ACTION_DOCS = {
                      "backtest, gate and conclusion are always visited.",
     "commit_evidence": "Commit ONE value of a tool output as evidence: `call_id` (e.g. 'C3') and `path` copied from "
                        "the PATHS list (e.g. 'windows.20d.peers[ticker=MAVI].lag_vs_sector_median'). The harness reads "
-                       "the value. Optional `label` describes it without numbers.",
+                       "the value and records what it means.",
     "preview_strategy": "Optional: validate a strategy `spec` before backtesting, e.g. {'type': 'sector_catchup', "
                         "'sector': 'Perakende', 'hold': 10}. If you do not need it, call advance.",
     "conclude": f"Final educational state `action` (one of {ACTIONS}) and `explanation`. The explanation cites the "
@@ -103,21 +108,20 @@ def _json_type(tp) -> dict:
 
 
 def _field_schemas() -> dict:
-    """Schema of every strategy field, from the code's constants (events, conditions, variants)."""
-    from ..events import BASIC_CONDITIONS, EVENT_FAMILIES
+    """Schema of every strategy field. The closed sets come from tools.param_choices, the same source as the
+    tool descriptions (free text let qwen2.5:7b write "CLOSE > EMA(20) AND CLOSE < EMA(50)" eight times)."""
+    from ..patterns import pattern_schema
     from ..variants import VARIANTS
+    ch = tools.param_choices()
     technical = {"tickers": {"type": "array", "items": {"type": "string"}},
-                 "event": {"type": "string", "enum": sorted(EVENT_FAMILIES)},
-                 # a condition name or a pair joined with ' & ' (generated from BASIC_CONDITIONS): free text let
-                 # qwen2.5:7b write "CLOSE > EMA(20) AND CLOSE < EMA(50)" eight times
-                 "condition": {"type": "string", "enum": BASIC_CONDITIONS + [
-                     f"{a} & {b}" for i, a in enumerate(BASIC_CONDITIONS) for b in BASIC_CONDITIONS[i + 1:]]},
-                 "hold": {"type": "integer"}, "episodes_only": {"type": "boolean"},
+                 "event": {"type": "string", "enum": ch["event"]},
+                 "condition": {"type": "string", "enum": ch["condition"]},
+                 "hold": {"type": "integer", "minimum": 1}, "episodes_only": {"type": "boolean"},
                  "variant": {"type": "string", "enum": VARIANTS}}
-    return {**technical, "sector": {"type": "string"}, "window": {"type": "integer"},
+    return {**technical, "sector": {"type": "string", "enum": ch["sector"]}, "window": {"type": "integer", "minimum": 1},
             "lag_threshold": {"type": "number"}, "require_strong_sector": {"type": "boolean"},
             "only_worst": {"type": "boolean"}, "episode_gap": {"type": "integer"}, "ticker": {"type": "string"},
-            "pattern": {"type": "string", "description": "weekday form, e.g. 'MON- => FRI+'"},
+            "pattern": pattern_schema(weekday_only=True),
             "name": {"type": "string"},
             "base": {"type": "object", "additionalProperties": False, "required": ["tickers", "event"],
                      "properties": {k: v for k, v in technical.items() if k != "variant"}}}
@@ -138,39 +142,59 @@ def strategy_schema() -> dict:
     return {"anyOf": alts}
 
 
-def function_schema(name: str, fn, description: str, enforce: bool = True) -> dict:
-    """JSON schema of one callable. With `enforce` (harness configurations C-E) the closed sets of the harness
-    are part of the schema: `advance.to` must be a state name and `conclude.action` one of the 8 actions.
-    Tickers are never restricted: the model must be able to name an unknown stock so that the gate can
-    block it."""
+def function_schema(name: str, fn, description: str, enforce: bool = True, choices: dict | None = None,
+                    doc_chars: int = HarnessConfig.tool_doc_chars) -> dict:
+    """JSON schema of one callable. With `enforce` (harness configurations C-E) every closed set is part of the
+    schema: the harness's own (`advance.to`, `conclude.action`, plan states) and every tool parameter listed in
+    `choices` (tools.param_choices: sectors, events, conditions, metrics, index, fx). Observed without it:
+    sector='ALL' 8 times, metrics=['revenue', 'net_income'] in 3 runs. Tickers are never restricted
+    (tools.OPEN_PARAMS): an unknown stock must reach the gate."""
     import inspect
     from .states import STATES
     hints = typing.get_type_hints(fn)
     props, required = {}, []
     for p in inspect.signature(fn).parameters.values():
-        if p.name in ("self", "reviewer"):
+        if p.name in ("self", "reviewer") or (enforce and p.name in tools.HIDDEN_FROM_MODEL):
             continue
         props[p.name] = strategy_schema() if p.name in ("spec", "strategy") else _json_type(hints.get(p.name, str))
         if enforce and (name, p.name) == ("advance", "to"):
             props[p.name] = {"type": "string", "enum": STATES}
         if enforce and (name, p.name) == ("conclude", "action"):
             props[p.name] = {"type": "string", "enum": ACTIONS}
+        if enforce and p.name in tools.PARAM_GRAMMARS:
+            props[p.name] = tools.PARAM_GRAMMARS[p.name]()
+        if enforce and choices and p.name in choices:
+            enum = {"type": "string", "enum": choices[p.name]}
+            props[p.name] = {"type": "array", "items": enum} if props[p.name].get("type") == "array" else enum
         if (name, p.name) == ("plan_analysis", "states"):
             from .states import PLANNABLE
             props[p.name] = {"type": "array", "items": {"type": "string", "enum": PLANNABLE}}
         if p.default is inspect.Parameter.empty:
             required.append(p.name)
-    return {"type": "function", "function": {"name": name, "description": description[:1500],
+    return {"type": "function", "function": {"name": name, "description": " ".join(description.split())[:doc_chars],
                                              "parameters": {"type": "object", "properties": props,
                                                             "required": required}}}
 
 
 def offered_functions(s: AnalysisSession) -> list[dict]:
     enforce = s.cfg.enforce_states
-    out = [function_schema(n, tools.REGISTRY[n], tools.REGISTRY[n].__doc__ or n, enforce) for n in s.allowed_tools()]
+    # a tool repeated with identical arguments in this state visit is not offered again until the state changes
+    # (observed: get_stock_history / get_index_history repeated 4 times in LOAD_MARKET_DATA)
+    skip = s.repeated_here() if enforce else set()
+    choices = tools.param_choices((s.universe or {}).get("tickers")) if enforce else None
+    out = [function_schema(n, tools.REGISTRY[n], tools.REGISTRY[n].__doc__ or n, enforce, choices, s.cfg.tool_doc_chars)
+           for n in s.allowed_tools() if n not in skip]
+    if enforce and s.tool_dates:
+        # the date range of a call comes from the question: its dates are the only values (or none: the
+        # harness then uses the question's period)
+        for f in out:
+            for p, spec in f["function"]["parameters"]["properties"].items():
+                if p in DATE_PARAMS:
+                    spec.clear()
+                    spec.update({"type": "string", "enum": s.tool_dates})
     for a in s.allowed_actions():
         if a in ACTION_DOCS:
-            f = function_schema(a, getattr(s, a), ACTION_DOCS[a], enforce)
+            f = function_schema(a, getattr(s, a), ACTION_DOCS[a], enforce, choices, s.cfg.tool_doc_chars)
             if a == "conclude" and enforce:
                 # only the actions that can pass the deterministic rules now (gate, candidate evidence)
                 f["function"]["parameters"]["properties"]["action"]["enum"] = s.legal_actions()
@@ -178,38 +202,58 @@ def offered_functions(s: AnalysisSession) -> list[dict]:
                 # only reachable states: the plan, the next mandatory state, allowed backward moves; never the
                 # current state (observed: 8 calls of advance(to=<current state>) in one run)
                 f["function"]["parameters"]["properties"]["to"]["enum"] = s.legal_advance_targets()
+            if a == "select_universe" and enforce:
+                # the closed sector list with its exit, offered only when it can be accepted
+                if s.sector_exit_refusal() is None:
+                    sec = f["function"]["parameters"]["properties"]["sector"]
+                    sec["enum"] = [*sec["enum"], NOT_IN_UNIVERSE]
+            if a == "select_universe" and enforce:
+                props = f["function"]["parameters"]["properties"]
+                if s.date_spans and not s.blocked:
+                    # the model reads the question's dates and declares them; the harness verifies them and
+                    # derives end and start (a free `start` / `end` is not offered)
+                    props.pop("end", None)
+                    props.pop("start", None)
+                    day = {"anyOf": [{"type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}$"}, {"type": "null"}]}
+                    props["question_dates"] = {"type": "array", "minItems": 1, "items": {
+                        "type": "object", "additionalProperties": False, "required": ["quote", "first_day", "last_day"],
+                        "properties": {"quote": {"type": "string", "maxLength": 80}, "first_day": day, "last_day": day}}}
+                    props["date_role"] = {"type": "string", "enum": ["AS_OF", "SINCE", "DURING"]}
+                    f["function"]["parameters"]["required"] = sorted(
+                        set(f["function"]["parameters"]["required"]) | {"question_dates", "date_role"})
+                else:
+                    props.pop("question_dates", None)
+                    props.pop("date_role", None)
             if a == "commit_evidence" and enforce:
                 # only (call, path) pairs that exist: one alternative per call with that call's listed paths
                 # (qwen2.5:7b invented 'lag_vs_xu100' 8 times although the error listed the real fields)
                 alts = [{"type": "object", "additionalProperties": False, "required": ["call_id", "path"],
-                         "properties": {"call_id": {"const": cid}, "path": {"type": "string", "enum": paths},
-                                        "label": {"type": "string", "maxLength": TEXT_LIMITS["label"]}}}
+                         "properties": {"call_id": {"const": cid}, "path": {"type": "string", "enum": paths}}}
                         for cid, paths in evidence_paths(s) if paths]
                 if alts:
                     f["function"]["x_arguments_any_of"] = alts
             if a == "commit_evidence" and len(s.evidence) >= s.cfg.max_evidence_items:
                 continue                    # evidence limit reached: not offered any more (harness refuses too)
             # free-text fields get a length limit: constrained decoding of an unbounded string let qwen2.5:7b
-            # write one label for more than 10 minutes (timeout)
+            # write one text field for more than 10 minutes (timeout)
             for p, spec in f["function"]["parameters"]["properties"].items():
-                if spec.get("type") == "string" and "enum" not in spec and p in TEXT_LIMITS:
-                    spec["maxLength"] = TEXT_LIMITS[p]
+                if spec.get("type") == "string" and "enum" not in spec and p in s.cfg.text_limits:
+                    spec["maxLength"] = s.cfg.text_limits[p]
             out.append(f)
     return out
 
 
-TEXT_LIMITS = {"label": 120, "reason": 200, "explanation": 1500}
 
 
 def evidence_paths(s: AnalysisSession) -> list[tuple[str, list[str]]]:
-    """(call_id, paths) for every call whose paths are listed in PATHS (same selection as paths_block)."""
+    """(call_id, paths) the model may commit: exactly the calls and lines listed in PATHS (listed_calls), so a
+    value the model has not been shown can never be offered; already committed pairs are left out (observed:
+    the same evidence re-committed 10 times)."""
     out = []
-    for c in s.calls.values():
-        if c["status"] != "ok" or c["tool"] in NOT_EVIDENCE_TOOLS or c["output"].get("status") == "NOT_AVAILABLE":
+    for c, lines in listed_calls(s):
+        if lines is None:
             continue
-        lines = path_preview(c["output"], PATH_LINES.get(c["tool"], 6), c["tool"])
         done = {e["path"] for e in s.evidence.values() if e["call_id"] == c["call_id"]}
-        # already committed pairs are not offered again (observed: the same evidence re-committed 10 times)
         out.append((c["call_id"], [p for p in (ln.split(" = ", 1)[0] for ln in lines) if p not in done]))
     return out
 
@@ -237,83 +281,151 @@ def function_catalogue(functions: list[dict]) -> str:
         fn = f["function"]
         props, req = fn["parameters"]["properties"], set(fn["parameters"].get("required", []))
         sig = ", ".join(f"{p}{'' if p in req else '?'}" for p in props)
-        desc = " ".join(fn["description"].split())
-        lines.append(f"- {fn['name']}({sig}): {desc[:700]}")
+        lines.append(f"- {fn['name']}({sig}): {fn['description']}")
     return "\n".join(lines)
 
 
 # ----------------------------------------------------------------------------- what the model sees
-# Lines of PATHS per tool (answering tools first) and keys that are never useful evidence. The whole PATHS block
-# is also capped: a small model with an 8k context loses the function-call format when the prompt overflows
-# (observed with qwen2.5:7b at ~6.6k tokens of PATHS).
-PATH_LINES = {"run_backtest": 22, "rank_sector_relative_strength": 12, "detect_reversal_events": 12,
-              "test_weekday_pattern": 12, "calculate_fundamental_change": 12, "get_fundamental_metrics": 10,
-              "calculate_indicators": 10, "get_macro_context": 8, "find_support_resistance": 8,
-              "get_stock_history": 4, "get_index_history": 4}
-NOT_EVIDENCE_TOOLS = {"check_data_quality", "build_evidence_bundle"}
-NOISY_KEYS = {"money", "execution", "spec", "trades_sample", "members", "sources", "config", "weekday_table",
-              "incomplete_dates", "episode_dates", "counting_rule", "success_rule", "rule", "notes", "change_rule",
-              "causality_note", "units", "source", "interpretation_rule", "multiple_testing_note", "last_bars",
-              "cost_assumptions_per_side", "improvement_rule", "growth_basis_note", "peers_list", "base"}
-PATHS_CHAR_BUDGET = 7500
-
-# The fields that carry each tool's RESULT, shown first in PATHS (tool-level knowledge, not tied to a question).
-# Without this, shallow but secondary fields crowd out the answer (observed: the catch-up hit rate of a
-# sector_catchup backtest was never shown, the model committed the XU100 difference instead).
-RESULT_FIELDS = {
-    "run_backtest": [r"^catchup_study\.horizons\.\w+\.(hit_rate_outperformed_peers|gap_closed_rate|n_complete|"
-                     r"false_positive_rate|mean_relative_return)$", r"^variants\[", r"^best_with_enough_trades$",
-                     r"^n_trades$", r"^scenarios\.base\.(cumulative_return|win_rate|sharpe|max_drawdown|"
-                     r"excess_vs_policy_rate|real_return)$", r"^benchmark_difference_vs_xu100_base_cost$",
-                     r"^difference_vs_policy_rate_base_cost$", r"^walk_forward\.folds_beating"],
-    "rank_sector_relative_strength": [r"most_lagging$", r"sector_median_return$", r"sector_strong$",
-                                      r"\.(lag_vs_sector_median|is_laggard|return)$", r"xu100_return$"],
-    "detect_reversal_events": [r"^n_episodes$", r"^conditions\.ALL\.(success_rate_5d|success_5d|failure_5d|"
-                               r"n_complete|mean_strength_5d)$", r"^expected_direction$",
-                               r"^conditions\.[^.]+\.success_rate_5d$"],
-    "test_weekday_pattern": [r"^verdict$", r"^periods\.\w+\.(p_outcome_given_condition|p_outcome_unconditional|"
-                             r"binomial_p_value|n_condition|cond_mean_hold_return)$", r"net_mean_after_costs\.base$"],
-    "calculate_fundamental_change": [r"^company_type$", r"^counts\.", r"^quarters\[.*\]\.label$",
-                                     r"^group_comparison\.\w+\.abn_vs_(xu100|peers)_(5|20)d\.mean$",
-                                     r"^quarters\[.*\]\.abn_vs_xu100_(5|20)d$", r"^changes\["],
-    "get_fundamental_metrics": [r"^company_type$", r"^quarters\["],
-    "calculate_indicators": [r"^states\.", r"^price_vs\.", r"^values\.(rsi|close|kama|supertrend|bb_lower|bb_upper)$"],
-    "get_macro_context": [r"change_pct$", r"latest_yoy_inflation$", r"policy_rate\.at_period_end$",
-                          r"fed_target_range\.at_period_end", r"real_policy_rate",
-                          r"fx_stock_relationship\.(same_period|next_period)\.(correlation|p_value)$"],
-    "find_support_resistance": [r"^levels\[\d\]\.(level|type|touch_count|strength|distance_pct)$", r"^last_close$"],
-    "get_stock_history": [r"^period_return$", r"^last_close$", r"^(first|last)_date$"],
-    "get_index_history": [r"^period_return$", r"^last_close$"],
-}
 
 
-def path_preview(output: dict, limit: int = 45, tool: str | None = None) -> list[str]:
-    """'path = value' lines of a tool output: the tool's result fields first (RESULT_FIELDS), then shallow
-    (summary) paths, so the model copies a path instead of guessing one."""
-    lines: list[str] = []
+# Upper bound of lines walked in one tool output before selection (a safety bound on very large outputs, not
+# a visibility rule: what is shown is chosen by path_preview's ranking and the PATHS budget).
+_WALK_LIMIT = 2000
+
+
+def preview_focus(args: dict, question: str = "", named=()) -> dict:
+    """What a call asked for, read from its own arguments (windows, hold, horizons, conditions, metrics,
+    tickers), and what the question asks for (its numbers and the stocks it names). path_preview shows the
+    values about these first. Observed: for 'son 20 işlem günü' the 5- and 10-day values were shown and the
+    20-day lag and hit rate were cut by the line limit, because the order did not depend on the question."""
+    nums, names = set(), set()
+
+    def walk(x):
+        if isinstance(x, bool) or x is None:
+            return
+        if isinstance(x, int):
+            nums.add(x)
+        elif isinstance(x, str):
+            if not E._dates_in(x):
+                names.add(x.replace(" ", "").upper())
+        elif isinstance(x, dict):
+            for v in x.values():
+                walk(v)
+        elif isinstance(x, (list, tuple)):
+            for v in x:
+                walk(v)
+    walk(args or {})
+    q_nums = set()
+    for tok in E._tokens(question or ""):
+        for v in E._readings(tok):
+            if v == int(v):
+                q_nums.add(int(v))
+    return {"arg_numbers": nums, "arg_names": names, "question_numbers": q_nums,
+            "question_names": {str(t).upper() for t in named}}
+
+
+def _segments(path: str) -> tuple[set[int], set[str], set[str]]:
+    """(day horizons, key names, selector values) of an evidence path, upper case without spaces."""
+    days, keys, sels = set(), set(), set()
+    for raw_key, raw_sel in E._SEG.findall(path):
+        key, sel = raw_key.strip(), raw_sel.strip()
+        if key:
+            keys.add(key.replace(" ", "").upper())
+            days |= {int(d) for d in E.DAY_HORIZON.findall(key)}
+        elif "=" in sel:
+            sels.add(sel.split("=", 1)[1].strip().strip("'\"").replace(" ", "").upper())
+    return days, keys, sels
+
+
+def _relevance(path: str, focus: dict | None) -> int:
+    """3 = about what the call asked for (its window, horizon, condition, metric, stock), 2 = about a stock the
+    question names, 1 = neutral, 0 = about a horizon or window that neither the call nor the question names
+    (e.g. 60d when they name 5, 10 and 20 days). A number of the question only keeps its horizon from being
+    demoted: it does not outrank fields without a horizon (an earnings label, a margin change)."""
+    if not focus:
+        return 1
+    days, keys, sels = _segments(path)
+    asked_days = focus["arg_numbers"] | focus["question_numbers"]
+    if days and asked_days and not days & asked_days:
+        return 0
+    if days & focus["arg_numbers"] or (keys | sels) & focus["arg_names"]:
+        return 3
+    if sels & focus["question_names"]:
+        return 2
+    return 1
+
+
+def _discriminating(focus: dict | None, paths: list[str]) -> dict | None:
+    """A name selects something only if it does not cover every item: when the call's ticker list (or the
+    question) names all peers, naming them ranks none of them first."""
+    if not focus:
+        return focus
+    sels = set().union(*(_segments(p)[2] for p in paths)) if paths else set()
+    out = dict(focus)
+    for k in ("arg_names", "question_names"):
+        if sels and sels <= focus[k] | {s for s in sels if not s.isalpha()}:
+            out[k] = focus[k] - sels
+    return out
+
+
+def _row_key(rows: list[dict], columns: list[str]) -> str | None:
+    """The column that names a row in a path ('[period=2026/Q2]'): the first one whose values are distinct, so
+    that the path selects exactly ONE row (observed: news rows named by their publication time, which two
+    disclosures can share; false_positive_examples named by a ticker that occurs twice). Identifier-like values
+    (text, whole numbers) are preferred; None when no column is distinct (rows are then named by position)."""
+    def distinct(c):
+        vals = [r.get(c) for r in rows]
+        return all(isinstance(v, (str, int, float)) and not isinstance(v, bool) for v in vals) and \
+            len({str(v) for v in vals}) == len(vals)
+    cols = [c for c in columns if all(c in r for r in rows) and distinct(c)]
+    named = [c for c in cols if all(isinstance(r[c], (str, int)) for r in rows)]
+    return (named or cols or [None])[0]
+
+
+def path_preview(output: dict, limit: int = 45, tool: str | None = None, focus: dict | None = None) -> list[str]:
+    """'path = value' lines of a tool output, best first: the tool's result fields (RESULT_FIELDS) before other
+    paths; among them, values about what the call and the question ask for (focus, see preview_focus) first;
+    then a round robin over the result fields. Every row of a table and every item of a list is considered
+    (observed: only the last 4 of 11 TUPRS quarters could ever be shown); the row key, which the path already
+    carries ('changes[period=2026/Q2].period'), is not repeated as a line."""
+    lines: list[tuple[int, str]] = []
 
     def walk(x, p, depth):
-        if len(lines) >= 600 or depth > 5:
+        if len(lines) >= _WALK_LIMIT or depth > 5:
             return
-        if isinstance(x, dict) and any(k in NOISY_KEYS for k in x) and p:
-            x = {k: v for k, v in x.items() if k not in NOISY_KEYS}
+        if isinstance(x, dict) and any(k in NOISE_KEYS for k in x) and p:
+            x = {k: v for k, v in x.items() if k not in NOISE_KEYS}
         if isinstance(x, dict) and set(x) == {"columns", "rows"}:
-            rows = x["rows"]
-            key = x["columns"][0]
-            for r in rows[-4:]:
-                walk(dict(zip(x["columns"], r)), f"{p}[{key}={r[0]}]", depth + 1)
+            dict_rows = [dict(zip(x["columns"], r, strict=False)) for r in x["rows"]]
+            key = _row_key(dict_rows, x["columns"]) if x["rows"] else None
+            # a table whose rows are named by a time (quarters, dates) is shown newest first, whatever order the
+            # tool used: when the limit cuts, the oldest rows go, never the latest (observed: only EREGL 2025/Q3
+            # shown, 2026/Q2 hidden; news, already newest first, were reversed to oldest first). Any other table is
+            # shown in the tool's own order (support/resistance levels come strongest first; reversing it showed
+            # the weakest, farthest level)
+            timed = bool(key) and all(isinstance(r[key], str) and (E._PERIOD.fullmatch(r[key]) or E._dates_in(r[key]))
+                                      for r in dict_rows)
+            order = list(enumerate(dict_rows))
+            if timed:
+                order.sort(key=lambda t: str(t[1][key]), reverse=True)
+            for i, row in order:
+                where = f"{p}[{key}={row[key]}]" if key else f"{p}[{i}]"
+                walk({c: v for c, v in row.items() if c != key}, where, depth + 1)
             return
         if isinstance(x, dict):
             for k, v in x.items():
-                if (p == "" and k in ("tool", "inputs", "as_of", "warnings")) or k in NOISY_KEYS:
+                if (p == "" and k in ENVELOPE_KEYS) or k in NOISE_KEYS:
                     continue
                 walk(v, f"{p}.{k}" if p else str(k), depth + 1)
             return
         if isinstance(x, list):
             if x and all(isinstance(i, dict) for i in x):
-                key = next((k for k in ("ticker", "period", "variant", "day", "start", "eid") if k in x[0]), None)
-                for i, item in enumerate(x[:6]):
-                    walk(item, f"{p}[{key}={item[key]}]" if key else f"{p}[{i}]", depth + 1)
+                key = _row_key(x, list(x[0]))
+                for i, item in enumerate(x):
+                    if key:
+                        walk({k: v for k, v in item.items() if k != key}, f"{p}[{key}={item[key]}]", depth + 1)
+                    else:
+                        walk(item, f"{p}[{i}]", depth + 1)
             elif len(x) <= 8:
                 lines.append((depth, f"{p} = {json.dumps(x, ensure_ascii=False)}"))
             return
@@ -321,13 +433,24 @@ def path_preview(output: dict, limit: int = 45, tool: str | None = None) -> list
 
     walk(output, "", 0)
     patterns = [re.compile(p) for p in RESULT_FIELDS.get(tool, [])]
+    focus = _discriminating(focus, [ln.split(" = ", 1)[0] for _, ln in lines])
 
-    def rank(i):
-        path = lines[i][1].split(" = ", 1)[0]
+    # Round robin over the result fields within a relevance level: the k-th line of every field before the
+    # (k+1)-th of any field, so a field with many lines (4 windows x peers, 5 variants) can never crowd another
+    # field out of the limit (observed: scenarios.base, peer lags and the latest quarter were hidden;
+    # tests/test_visibility.py).
+    keys, seen = [], {}
+    for i, (depth, line) in enumerate(lines):
+        path = line.split(" = ", 1)[0]
         hit = next((k for k, pat in enumerate(patterns) if pat.search(path)), len(patterns))
-        return hit, lines[i][0], i                                   # result fields, then shallow, stable
-
-    return [lines[i][1] for i in sorted(range(len(lines)), key=rank)[:limit]]
+        rel = _relevance(path, focus)
+        nth = seen.get((rel, hit), 0)
+        seen[(rel, hit)] = nth + 1
+        if hit == len(patterns):                                     # not a result field: after all of them
+            keys.append((1, -rel, 0, 0, depth, i))
+        else:
+            keys.append((0, -rel, nth, hit, 0, i))
+    return [lines[i][1] for i in sorted(range(len(lines)), key=lambda i: keys[i])[:limit]]
 
 
 def _args_brief(args: dict) -> str:
@@ -338,31 +461,43 @@ def _args_brief(args: dict) -> str:
     return "(" + ", ".join(f"{k}={v}" for k, v in keep.items()) + ")" if keep else ""
 
 
-def paths_block(s: AnalysisSession) -> list[str]:
-    """PATHS for commit_evidence within a character budget: answering tools first, newest calls first."""
+def listed_calls(s: AnalysisSession) -> list[tuple[dict, list[str] | None]]:
+    """(call, preview lines) of every evidence call: answering tools first, newest first, within the PATHS
+    character budget; lines = None when the call did not fit (it is then neither shown nor offered)."""
     out, used = [], 0
     calls = [c for c in s.calls.values() if c["status"] == "ok" and c["tool"] not in NOT_EVIDENCE_TOOLS
              and c["output"].get("status") != "NOT_AVAILABLE"]
-    calls.sort(key=lambda c: (-PATH_LINES.get(c["tool"], 6), -int(c["call_id"][1:])))
+    # analysis results before plain price summaries (the tools of LOAD_MARKET_DATA), newest first
+    data_tools = set(STATE_TOOLS["LOAD_MARKET_DATA"])
+    calls.sort(key=lambda c: (c["tool"] in data_tools, -int(c["call_id"][1:])))
+    named = s.named["in_universe"]
     for c in calls:
-        # Each line is already the two arguments of commit_evidence; the call is described in a comment that
-        # cannot be mistaken for a path (a 'tool(args):' header was copied as a path by qwen2.5:7b).
-        block = [f"# {c['call_id']} = {c['tool']} {_args_brief(c['args'])}".rstrip()]
-        for ln in path_preview(c["output"], PATH_LINES.get(c["tool"], 6), c["tool"]):
-            path, value = ln.split(" = ", 1)
-            block.append(f'call_id="{c["call_id"]}" path="{path}"   value: {value}')
-        size = sum(len(b) for b in block)
-        if used + size > PATHS_CHAR_BUDGET:
-            out.append(f"# {c['call_id']} = {c['tool']} (not listed; a wrong path returns the available keys)")
+        lines = path_preview(c["output"], PREVIEW_LINES.get(c["tool"], 6), c["tool"],
+                             preview_focus(c["args"], s.question, named))
+        size = sum(len(ln) + 40 for ln in lines) + sum(len(n) + 12 for n in output_notes(c["output"]))
+        if used + size > s.cfg.paths_char_budget:
+            out.append((c, None))
             continue
-        out += block
+        out.append((c, lines))
         used += size
     return out
 
 
-def _language(question: str) -> str:
-    tr = re.search(r"[ğüşıöçĞÜŞİÖÇ]|\b(ve|mi|mı|var|nasıl|hangi|hisse|sektör|bilanço)\b", question, re.IGNORECASE)
-    return "Turkish" if tr else "English"
+def paths_block(s: AnalysisSession) -> list[str]:
+    """PATHS for commit_evidence: the same selection as evidence_paths (listed_calls)."""
+    out = []
+    for c, lines in listed_calls(s):
+        if lines is None:
+            out.append(f"# {c['call_id']} = {c['tool']} (not listed: too many results; not committable)")
+            continue
+        # Each line is already the two arguments of commit_evidence; the call is described in a comment that
+        # cannot be mistaken for a path (a 'tool(args):' header was copied as a path by qwen2.5:7b).
+        out.append(f"# {c['call_id']} = {c['tool']} {_args_brief(c['args'])}".rstrip())
+        out += [f"#   read: {n}" for n in output_notes(c["output"])]
+        for ln in lines:
+            path, value = ln.split(" = ", 1)
+            out.append(f'call_id="{c["call_id"]}" path="{path}"   value: {value}')
+    return out
 
 
 def system_prompt(s: AnalysisSession) -> str:
@@ -377,7 +512,7 @@ def system_prompt(s: AnalysisSession) -> str:
         "4. Right after select_universe, call plan_analysis with only the analysis states the question needs; "
         "then `advance` moves through the plan. Make one or two calls per state, then advance.\n"
         "5. Evidence = commit_evidence(call_id, path) with a path copied from PATHS; the harness reads the value.\n"
-        f"6. The conclusion `action` is one of {ACTIONS}. The explanation is written in {_language(s.question)} and "
+        f"6. The conclusion `action` is one of {ACTIONS}. The explanation is written in the language of the question and "
         "answers EVERY part of the question in order, each part with the evidence id that supports it (E1, E2, "
         "...); if no evidence answers a part, say so. Use only numbers and dates of committed evidence; a ratio "
         "may be written as a percentage (0.1126 -> 11.26%), with the precision it has or rounded.\n"
@@ -397,17 +532,29 @@ def user_message(s: AnalysisSession, last: dict | None, recent: list[str], nudge
         view["gate_allowed_actions"] = s.gate_report["allowed_actions"]
     parts = ["OBSERVATION:", json.dumps(view, ensure_ascii=False, default=str)]
     if s.state in ("BUILD_EVIDENCE", "RUN_BACKTEST"):
-        parts.append("PATHS (copy one into commit_evidence):")
+        parts.append("PATHS (copy one into commit_evidence; '# read:' lines are warnings and notes to take into "
+                     "account, not evidence):")
         parts += paths_block(s)
+    if s.gate_report and s.state in ("RISK_GATE", "GENERATE_EXPLANATION"):
+        # what the explanation must take into account: the gate's findings and the notes of the evidence calls
+        g = s.gate_report
+        findings = [f"{k}: {d}" for k in ("hard_blocks", "unsafe", "investigate", "warnings") for d in g.get(k, [])]
+        used = dict.fromkeys(e["call_id"] for e in s.evidence.values())
+        notes = list(dict.fromkeys(n for cid in used if cid in s.calls for n in output_notes(s.calls[cid]["output"])))
+        if findings or notes:
+            parts.append("TAKE INTO ACCOUNT IN THE EXPLANATION (risk gate findings, warnings and notes of the "
+                         "evidence):")
+            parts += [f"- {x}" for x in findings + notes]
     if last is not None:
         shown = {k: last.get(k) for k in ("ok", "code", "detail", "call_id", "eid", "value", "problems") if
                  last.get(k) not in (None, "", [])}
         if "output" in last:
             out = json.dumps(last["output"], ensure_ascii=False, default=str)
-            shown["output"] = out[:3500] + (" ...(truncated)" if len(out) > 3500 else "")
+            n = s.cfg.last_output_chars
+            shown["output"] = out[:n] + (" ...(truncated)" if len(out) > n else "")
         parts += ["LAST RESULT:", json.dumps(shown, ensure_ascii=False, default=str)]
     if recent:
-        parts += ["RECENT STEPS:", "; ".join(recent[-6:])]
+        parts += ["RECENT STEPS:", "; ".join(recent[-s.cfg.recent_steps:])]
     if nudge:
         parts.append(f"NOTE: {nudge}")
     parts.append(f"NEXT STEP: {obs['next']}")
@@ -418,141 +565,52 @@ def user_message(s: AnalysisSession, last: dict | None, recent: list[str], nudge
 class OllamaClient:
     """Minimal client of a local Ollama server (no network beyond localhost, no extra dependency).
 
-    mode="structured" (default): the output is constrained to call_schema(functions) (Ollama `format`), so it
-    is always one well-formed call of an offered function. mode="tools": the model's native tool calling,
-    with text fallbacks; kept to compare models and for models without structured outputs."""
+    The output is constrained to call_schema(functions) (Ollama `format`): it is always one well-formed call
+    of an offered function, so no text parsing or repair is needed."""
 
     def __init__(self, model: str = "qwen2.5:7b", host: str = "http://127.0.0.1:11434", num_ctx: int = 8192,
-                 temperature: float = 0.0, seed: int = 0, timeout: int = 180, mode: str = "structured",
-                 num_predict: int = 700):
-        if mode not in ("structured", "tools"):
-            raise ValueError("mode must be 'structured' or 'tools'")
-        self.model, self.host, self.timeout, self.mode = model, host.rstrip("/"), timeout, mode
+                 temperature: float = 0.0, seed: int = 0, timeout: int = 180, num_predict: int = 700):
+        self.model, self.host, self.timeout = model, host.rstrip("/"), timeout
         # num_predict caps one answer (a call with a ~1500-character explanation fits); without it a model can
         # keep generating until the timeout
         self.options = {"temperature": temperature, "seed": seed, "num_ctx": num_ctx, "num_predict": num_predict}
 
     def chat(self, messages: list[dict], functions: list[dict]) -> dict:
-        payload = {"model": self.model, "messages": messages, "stream": False, "options": self.options}
-        if self.mode == "structured":
-            msgs = [dict(m) for m in messages]
-            msgs[0]["content"] += "\n\n" + function_catalogue(functions)
-            payload.update(messages=msgs, format=call_schema(functions))
-        else:
-            payload["tools"] = [{**f, "function": {k: v for k, v in f["function"].items() if not k.startswith("x_")}}
-                                for f in functions]
+        msgs = [dict(m) for m in messages]
+        msgs[0]["content"] += "\n\n" + function_catalogue(functions)
+        payload = {"model": self.model, "messages": msgs, "stream": False, "options": self.options,
+                   "format": call_schema(functions)}
         # exactly what the model received, for the transcript (training data must match inference input)
-        sent = {"mode": self.mode, "messages": payload["messages"], "format": payload.get("format"),
-                "tools": payload.get("tools")}
+        sent = {"mode": "structured", "messages": msgs, "format": payload["format"]}
         req = urllib.request.Request(f"{self.host}/api/chat", data=json.dumps(payload).encode(),
                                      headers={"Content-Type": "application/json"})
         t0 = time.time()
         with urllib.request.urlopen(req, timeout=self.timeout) as r:
             res = json.loads(r.read())
         msg = res.get("message", {})
-        calls, parse = [], "native_tool_call"
-        if self.mode == "structured":
-            parse = "structured"
-            try:
-                obj = json.loads(msg.get("content") or "")
-                calls = [{"name": obj["name"], "arguments": obj.get("arguments", {})}]
-            except (ValueError, KeyError, TypeError):
-                parse = "structured_unparsed"
-        else:
-            calls = [{"name": c["function"]["name"], "arguments": c["function"].get("arguments", {})}
-                     for c in msg.get("tool_calls") or []]
+        calls, parse = [], "structured"
+        try:
+            obj = json.loads(msg.get("content") or "")
+            calls = [{"name": obj["name"], "arguments": obj.get("arguments", {})}]
+        except (ValueError, KeyError, TypeError):
+            parse = "structured_unparsed"
         return {"calls": calls, "content": msg.get("content", ""), "parse": parse, "sent": sent,
                 "seconds": round(time.time() - t0, 2),
                 "prompt_tokens": res.get("prompt_eval_count", 0), "output_tokens": res.get("eval_count", 0)}
 
 
-def _param_order(functions) -> dict[str, list[str]]:
-    out = {}
-    for f in functions or []:
-        if isinstance(f, str):
-            out[f] = []
-        else:
-            out[f["function"]["name"]] = list(f["function"]["parameters"]["properties"])
-    return out
-
-
-def python_style_calls(text: str, functions) -> list[tuple[str, dict]]:
-    """Calls written as text in Python syntax, e.g. commit_evidence("C7", "windows.20d.most_lagging") or
-    advance(to="RUN_BACKTEST", reason="..."). Parsed with ast and literal_eval only: nothing is executed.
-    Positional arguments follow the function's parameter order."""
-    import ast
-    params = _param_order(functions)
-    out = []
-    for m in re.finditer(r"\b([a-z_]+)\s*\(", text or ""):
-        name = m.group(1)
-        if name not in params:
-            continue
-        depth, end = 0, None
-        for i in range(m.end() - 1, len(text)):
-            if text[i] == "(":
-                depth += 1
-            elif text[i] == ")":
-                depth -= 1
-                if depth == 0:
-                    end = i + 1
-                    break
-        if end is None:
-            continue
+def parse_call(reply: dict) -> tuple[str | None, dict | None]:
+    """The model's call from a structured reply; (None, None) when there is none."""
+    if not reply.get("calls"):
+        return None, None
+    c = reply["calls"][0]
+    args = c.get("arguments", {})
+    if isinstance(args, str):
         try:
-            node = ast.parse(text[m.start():end], mode="eval").body
-            pos = [ast.literal_eval(a) for a in node.args]
-            kw = {k.arg: ast.literal_eval(k.value) for k in node.keywords if k.arg}
-        except (SyntaxError, ValueError, TypeError, AttributeError):
-            continue
-        if len(pos) > len(params[name]) and params[name]:
-            continue
-        args = dict(zip(params[name], pos))
-        args.update(kw)
-        out.append((name, args))
-    return out
-
-
-def parse_calls(reply: dict, functions=None) -> list[tuple[str, dict | None]]:
-    """Every call the model expressed, in order: native tool calls, else a JSON object in the text, else
-    Python-style calls in the text, else a bare function name. The harness validates whatever is parsed."""
-    name, args = parse_call(reply, functions)
-    if reply.get("calls") or name is None:
-        return [(name, args)] if name else []
-    py = python_style_calls(reply.get("content") or "", functions)
-    return py or [(name, args)]
-
-
-def parse_call(reply: dict, offered=None) -> tuple[str | None, dict | None]:
-    """The model's single function call; falls back to a JSON object written in the text, then to Python-style
-    calls, then to a reply that is just the name of an offered function (small models often answer 'advance'
-    as text). The harness still validates whatever is parsed."""
-    if reply["calls"]:
-        c = reply["calls"][0]
-        args = c["arguments"]
-        if isinstance(args, str):
-            try:
-                args = json.loads(args)
-            except ValueError:
-                return c["name"], None
-        return c["name"], args
-    m = re.search(r"\{.*\}", reply.get("content") or "", re.DOTALL)
-    if m:
-        try:
-            obj = json.loads(m.group(0))
-            name = obj.get("name") or obj.get("function")
-            args = obj.get("arguments", obj.get("args", obj.get("parameters", {})))
-            if isinstance(name, str):
-                return name, args if isinstance(args, dict) else None
+            args = json.loads(args)
         except ValueError:
-            pass
-    py = python_style_calls(reply.get("content") or "", offered)
-    if py:
-        return py[0]
-    bare = re.sub(r"[`'\"*.()\s]", "", reply.get("content") or "")
-    for name in _param_order(offered):
-        if bare.lower() == name.lower():
-            return name, {}
-    return None, None
+            return c["name"], None
+    return c["name"], args
 
 
 def auto_review(decision: str = "ACCEPT"):
@@ -571,6 +629,7 @@ def run_agent(question: str, client, preset: str = "E", db_path=None, max_steps:
     s = AnalysisSession(question, HarnessConfig.preset(preset), db_path=db_path)
     review_fn = review_fn or prompt_review
     last, recent, nudge, invalid_run = None, [], None, 0
+    marker, still = None, 0                 # progress watchdog (see the end of the loop)
     transcript, llm = [], {"turns": 0, "seconds": 0.0, "prompt_tokens": 0, "output_tokens": 0, "no_call": 0,
                          "parse_modes": {}, "runner_advances": 0}
     for _ in range(max_steps):
@@ -603,16 +662,9 @@ def run_agent(question: str, client, preset: str = "E", db_path=None, max_steps:
         llm["seconds"] += reply.get("seconds", 0)
         llm["prompt_tokens"] += reply.get("prompt_tokens", 0)
         llm["output_tokens"] += reply.get("output_tokens", 0)
-        candidates = parse_calls(reply, functions)
-        # how the call was obtained, so that harness repairs never hide the model's raw behaviour
-        mode = reply.get("parse") or ("native_tool_call" if reply.get("calls") else "text_fallback")
-        if not reply.get("calls") and candidates:
-            mode = "text_fallback"
+        name, args = parse_call(reply)
+        mode = reply.get("parse", "structured")
         llm["parse_modes"][mode] = llm["parse_modes"].get(mode, 0) + 1
-        # several calls written at once: take the first one that has not already succeeded in this state
-        fresh = [(n, a) for n, a in candidates
-                 if not (isinstance(a, dict) and (s.state, n, dumps(_clean_args(a))) in s._succeeded)]
-        name, args = (fresh or candidates or [(None, None)])[0]
         state_before = s.state
         # one transcript record per model turn, holding EXACTLY what the model received (messages as sent, with
         # the function catalogue, and the constrained-output schema or tool list) and what it answered.
@@ -621,8 +673,10 @@ def run_agent(question: str, client, preset: str = "E", db_path=None, max_steps:
                 "sent": reply.get("sent") or {"messages": messages, "format": None, "tools": functions},
                 "offered": [f["function"]["name"] for f in functions], "seconds": reply.get("seconds"),
                 "model_reply": {"content": reply.get("content", ""), "calls": reply.get("calls", [])}}
-        budget = max(CALLS_PER_STATE, len((s.universe or {}).get("tickers", [])) + 1)
-        made = sum(1 for c in s.calls.values() if c["state"] == s.state and c["status"] == "ok")
+        budget = max(s.cfg.calls_per_state, len((s.universe or {}).get("tickers", [])) + 1)
+        # calls of THIS visit: a state entered again by going back gets its own budget (observed: the earlier
+        # visit's calls filled the budget, so the call the model went back for was never run)
+        made = len(s.tools_this_visit())
         if name in tools.REGISTRY and made >= budget and s.cfg.enforce_states and s._exit_problem() is None:
             # call budget of this state reached and its requirements are met: the model's call is NOT run; the
             # runner moves on. Recorded with the state the input was built for, never as a training target.
@@ -648,11 +702,30 @@ def run_agent(question: str, client, preset: str = "E", db_path=None, max_steps:
             invalid_run = 0 if last["ok"] else invalid_run + 1
             recent.append(f"{name}->{last['code']}")
             transcript.append({**turn, "call": {"name": name, "arguments": args}, "executed": True,
-                               "code": last["code"], "train_ok": last["code"] == "OK" and mode != "text_fallback"})
+                               "code": last["code"], "train_ok": last["code"] == "OK" and mode == "structured"})
             if verbose:
                 print(f"[{last['state']:<32}] {name:<30} -> {last['code']}"
                       + (f": {str(last.get('detail'))[:90]}" if last.get("detail") else ""), flush=True)
-        if invalid_run >= STUCK_PATIENCE and s.cfg.enforce_states and s._exit_problem() is None \
+        # General watchdog: whatever the loop looks like (repeats, invalid calls, going back and forth between
+        # states), progress means a new successful call, new evidence, a state further than ever, or a new
+        # conclusion attempt. Without any for cfg.no_progress_turns turns the runner moves forward, if the state's
+        # requirements are met (no harness rule is relaxed). Those turns are taken out of the training data
+        # even when each step was individually OK (going back and forth is OK step by step, but must not be
+        # learned).
+        now = (sum(c["status"] == "ok" for c in s.calls.values()), len(s.evidence),
+               max(STATES.index(v) for v in s.visited), s.attempts)
+        still = still + 1 if now == marker else 0
+        marker = now
+        if still >= s.cfg.no_progress_turns and s.cfg.enforce_states and s._exit_problem() is None \
+                and s.state not in ("GENERATE_EXPLANATION", "HUMAN_REVIEW", "LOG_AND_CLOSE"):
+            for t in transcript[-still:]:
+                t["train_ok"], t["no_progress"] = False, True
+            last = s.step("advance", {"reason": f"moved on by the runner: no progress in {still} turns"})
+            recent.append(f"runner:no-progress-advance->{last['code']}")
+            llm["runner_advances"] += 1
+            still = 0
+            continue
+        if invalid_run >= s.cfg.stuck_patience and s.cfg.enforce_states and s._exit_problem() is None \
                 and s.state not in ("GENERATE_EXPLANATION", "HUMAN_REVIEW", "LOG_AND_CLOSE"):
             # stuck in a state whose requirements are already met (optional, or mandatory without an unmet exit
             # condition): move on, logged as a runner step. No harness rule is relaxed by this.
