@@ -50,8 +50,10 @@ def _catch_up(calls: dict) -> list[dict]:
     out = []
     ranks = _ok_calls(calls, "rank_sector_relative_strength")
     if ranks:
+        # a laggard whose own sector is strong (a universe-wide scan gives each stock its own sector's strength)
         hits = [(c["call_id"], w) for c in ranks for w, v in (c["output"].get("windows") or {}).items()
-                if v.get("sector_strong") and any(p.get("is_laggard") for p in v.get("peers", []))]
+                if any(p.get("is_laggard") and p.get("sector_strong", v.get("sector_strong"))
+                       for p in v.get("peers", []))]
         if not hits:
             out.append(_finding("NO_LAGGARD_IN_STRONG_SECTOR", a, ranks[-1]["call_id"],
                                 "no window shows a laggard (lag <= -5 points) in a STRONG sector (median > 0 and "
@@ -133,6 +135,16 @@ def _fundamental(calls: dict) -> list[dict]:
             out.append(_finding("LATEST_QUARTER_NOT_IMPROVING", a, latest[-1][0],
                                 "the latest disclosed quarter is not IMPROVING ("
                                 + "; ".join(f"{cid} {p}: {lab}" for cid, p, lab in latest) + ")", True))
+    tests = [c for c in _ok_calls(calls, "run_backtest") if _strategy_type(c) == "fundamental_event"]
+    if not tests:
+        out.append(_finding("NO_FUNDAMENTAL_VERIFICATION", a, "", "no fundamental_event backtest verifies the "
+                                                                  "improving-quarter rule", True))
+    else:
+        res = [_backtest_supports(c) for c in tests]
+        if not any(ok for ok, _ in res):
+            out.append(_finding("FUNDAMENTAL_BACKTEST_NOT_SUPPORTED", a, tests[-1]["call_id"],
+                                "; ".join(d for _, d in res), True))
+    if changes:
         for c in changes:
             g = ((c["output"].get("group_comparison") or {}).get("IMPROVING") or {}).get("abn_vs_xu100_5d") or {}
             if g.get("mean") is not None and g["mean"] <= 0:
@@ -235,8 +247,8 @@ def _verifies(action: str, e: dict, c: dict) -> bool:
     if action == "TECHNICAL_REVERSAL_CANDIDATE":
         return c["tool"] == "run_backtest" and _strategy_type(c) in ("technical_event", "variants") \
             and _is_performance_path(p) and _backtest_supports(c)[0]
-    if action == "FUNDAMENTAL_IMPROVEMENT_CANDIDATE":   # post-disclosure reaction of improving quarters (section 14)
-        return c["tool"] == "calculate_fundamental_change" and p.startswith("group_comparison.IMPROVING.abn_vs_")
+    if action == "FUNDAMENTAL_IMPROVEMENT_CANDIDATE":   # the backtest of the improving-quarter rule (sections 14, 18)
+        return c["tool"] == "run_backtest" and _strategy_type(c) == "fundamental_event" and _is_performance_path(p)
     return False
 
 
@@ -246,8 +258,9 @@ VERIFICATION_NEEDED = {
     "TECHNICAL_REVERSAL_CANDIDATE": "a performance result of the supporting technical_event/variants backtest "
                                     "(scenarios.base.win_rate / cumulative_return / sharpe, a variant's result, or "
                                     "benchmark_difference_vs_xu100_base_cost)",
-    "FUNDAMENTAL_IMPROVEMENT_CANDIDATE": "the historical price reaction after improving quarters "
-                                         "(group_comparison.IMPROVING.abn_vs_xu100_5d.mean or similar)",
+    "FUNDAMENTAL_IMPROVEMENT_CANDIDATE": "a performance result of the fundamental_event backtest (buy after the "
+                                         "KAP disclosure of an IMPROVING quarter: scenarios.base.win_rate / "
+                                         "cumulative_return, or benchmark_difference_vs_xu100_base_cost)",
 }
 
 
@@ -270,9 +283,11 @@ def _catchup_situation(e: dict, c: dict, focus) -> tuple[str, str, str | None] |
         return None
     w = (c["output"].get("windows") or {}).get(win) or {}
     peer = next((p for p in w.get("peers", []) if p.get("ticker") == stock), {})
+    # a universe-wide scan (ALL_SECTORS) gives each stock its own sector's strength
+    strong = peer.get("sector_strong", w.get("sector_strong"))
     if focus and stock not in focus:
         problem = f"{stock} is not a stock this analysis is about ({sorted(focus)})"
-    elif not w.get("sector_strong"):
+    elif not strong:
         problem = f"the sector is not strong in the {win} window"
     elif not peer.get("is_laggard"):
         problem = f"{stock} is not a laggard in the {win} window"

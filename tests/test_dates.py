@@ -28,8 +28,9 @@ def test_date_like_places_are_found_without_a_list_of_formats():
         assert D.day_dates(text) == [day], text
     assert spans("Haziran 2025 itibarıyla") == [("Haziran 2025", [("2025-06-01", "2025-06-30")])]
     assert spans("Ocak–Haziran 2025 döneminde") == [("Ocak–Haziran 2025", [("2025-01-01", "2025-06-30")])]
-    assert spans("2024-2025 döneminde") == [("2024", [("2024-01-01", "2024-12-31")]),
-                                           ("2025", [("2025-01-01", "2025-12-31")])]
+    # a number alone is not a date by its form: '2025 yılında' and '2000 TL' differ only in their words
+    assert spans("2024-2025 döneminde") == [] and spans("THYAO 2000 TL'nin altına düşer mi?") == []
+    assert D.future_spans("2027 hedefi") == ["2027"] and D.future_spans("THYAO 2000 TL") == []
 
 
 def test_order_comes_from_the_locale_data_and_stays_open_where_no_locale_fixes_it():
@@ -59,12 +60,11 @@ Q = "31.03.25 itibarıyla AKBNK; Haziran 2025 ve 01.01.2024 – 10.09.2026; 2024
 
 def test_a_declaration_must_agree_with_what_the_question_writes():
     ok = [("31.03.25", "2025-03-31", "2025-03-31"), ("Haziran 2025", "2025-06-01", "2025-06-30"),
-          ("01.01.2024 – 10.09.2026", "2024-01-01", AS_OF), ("2024-2025", "2024-01-01", "2025-12-31"),
-          ("5/10/20", None, None)]                                   # 2020: outside the data, may be 'not a date'
+          ("01.01.2024 – 10.09.2026", "2024-01-01", AS_OF), ("5/10/20", None, None)]                                   # 2020: outside the data, may be 'not a date'
     for quote, a, b in ok:
         assert D.check_declaration(Q, quote, a, b) is None, quote
     bad = [("31.03.25", "2025-05-31", "2025-05-31"), ("Haziran 2025", "2025-07-01", "2025-07-31"),
-           ("Haziran 2025", "2024-06-01", "2025-06-30"), ("2024-2025", "2024-01-01", "2026-12-31"),
+           ("Haziran 2025", "2024-06-01", "2025-06-30"),
            ("31.03.25", None, None), ("AKBNK geride", "2025-01-01", "2025-01-01"), ("31.03.25", "2025-03-31", "x")]
     for quote, a, b in bad:
         assert D.check_declaration(Q, quote, a, b), quote
@@ -81,20 +81,25 @@ def day(quote, d):
     return {"quote": quote, "first_day": d, "last_day": d}
 
 
-def test_the_model_must_declare_every_date_and_cannot_invent_one(tmp_path):
+def test_the_harness_reads_what_has_one_reading_and_the_model_declares_the_rest(tmp_path):
+    """Observed: asked to declare every date, qwen2.5:7b attached the period '01.01.2024 – 10.09.2026' to the quote
+    '01.01.2024', the declaration was refused 8 times and the session aborted. A date with one reading is read by
+    the harness; the model declares only what needs the language."""
     q = "AKBNK'yı 01.01.2024 – 10.09.2026 döneminde incele"
     s, fn, r = _start(tmp_path, q, tickers=["AKBNK"])
-    assert {"question_dates", "date_role"} <= set(fn["parameters"]["required"])
-    assert "end" not in fn["parameters"]["properties"] and r["code"] == "BAD_ARGUMENTS"
-    s, _, r = _start(tmp_path, q, tickers=["AKBNK"], date_role="DURING", question_dates=[day("01.01.2024", "2024-01-01")])
-    assert r["code"] == "BAD_ARGUMENTS" and "10.09.2026" in r["detail"]                 # a date left out
-    s, _, r = _start(tmp_path, q, tickers=["AKBNK"], date_role="DURING",
-                     question_dates=[day("01.01.2024", "2024-01-01"), day("10.09.2026", "2026-09-10"),
-                                     day("döneminde", "2025-06-30")])
-    assert r["code"] == "BAD_ARGUMENTS" and "writes no date" in r["detail"]          # a wordy quote with a date
-    s, _, r = _start(tmp_path, q, tickers=["AKBNK"], date_role="DURING",
-                     question_dates=[day("01.01.2024", "2024-01-01"), day("10.09.2026", "2026-09-10")])
+    props = fn["parameters"]["properties"]
+    assert "question_dates" not in props and "date_role" not in props and "end" not in props
     assert r["ok"] and s.period == {"start": "2024-01-01", "end": AS_OF} and s.tool_dates == ["2024-01-01", AS_OF]
+    # a declaration is still checked: a wrong day, a day read as a period, a wordy quote carrying a date
+    for bad, words in [([day("01.01.2024", "2024-02-01")], "2024-01-01"),
+                       ([{"quote": "01.01.2024", "first_day": "2024-01-01", "last_day": AS_OF}], "one day"),
+                       ([day("döneminde", "2025-06-30")], "writes no date")]:
+        s, _, r = _start(tmp_path, q, tickers=["AKBNK"], question_dates=bad)
+        assert r["code"] == "BAD_ARGUMENTS" and words in r["detail"], (bad, r["detail"])
+    # a date with two readings must be declared, and the message names both
+    s, fn, r = _start(tmp_path, "As of 9/10/2026, is THYAO lagging its sector?", tickers=["THYAO"], date_role="AS_OF")
+    assert {"question_dates", "date_role"} <= set(fn["parameters"]["required"])
+    assert r["code"] == "BAD_ARGUMENTS" and "2026-09-10" in r["detail"] and "2026-10-09" in r["detail"]
 
 
 def test_the_role_of_a_single_date(tmp_path):

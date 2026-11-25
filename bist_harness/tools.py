@@ -204,7 +204,8 @@ def find_support_resistance(ticker: str, date: str | None = None, tolerance: flo
 def rank_sector_relative_strength(sector: str | None = None, tickers: list[str] | None = None,
                                   date: str | None = None, windows: list[int] | None = None) -> dict:
     """Peer returns, sector median, lag score (stock - sector median) and rank per window, as of a date.
-    Give an explicit ticker list when the question names the peers."""
+    Give an explicit ticker list when the question names the peers; sector='ALL_SECTORS' scans the whole study
+    universe, each stock against its own sector."""
     from .sector import rank_sector_relative_strength as _r
 
     def body(w):
@@ -383,7 +384,7 @@ def get_speech_features(source_id: str | None = None) -> dict:
 def run_backtest(strategy: dict, start: str | None = None, end: str | None = None,
                  walk_forward_folds: int = 3) -> dict:
     """Backtest a strategy spec with next-open execution, 4 cost scenarios and XU100 / buy-and-hold
-    benchmarks. strategy.type: 'technical_event' | 'sector_catchup' | 'weekday'.
+    benchmarks. strategy.type: 'technical_event' | 'sector_catchup' | 'weekday' | 'fundamental_event'.
     For 'sector_catchup' the output also has the catch-up study (5/10/20-day hit rate, gap-closed rate,
     false positives)."""
     from .sector import laggard_catchup_study
@@ -492,6 +493,13 @@ PARAM_GRAMMARS = {"pattern": _pattern_grammar}
 # the evaluation and opens data mining over settings.
 HIDDEN_FROM_MODEL = {"config_overrides": "indicator settings are fixed (indicators.DEFAULT_CONFIG)"}
 
+# Tools whose arguments the harness fills itself in configurations C-E: the model only calls them. The data
+# quality of an analysis is that of ITS stocks, ITS period and the data ITS plan needs, all known to the harness
+# (observed: the model checked AKBNK with an invented bundle on a THYAO question and got PASS; listing the 30
+# stocks of a universe-wide question took the 7B model minutes).
+HARNESS_FILLED = {"check_data_quality": "the harness checks this analysis: its stocks and period (select_universe) "
+                                        "and the fundamental / macro data its plan needs"}
+
 # Parameters that are deliberately NOT a closed set, with the reason. Every tool parameter must be either in
 # param_choices or here (tests/test_schema.py): a new parameter forces this decision instead of being forgotten.
 OPEN_PARAMS = {
@@ -589,8 +597,9 @@ RESULT_FIELDS = {
                      r"^n_trades$", r"^scenarios\.base\.(cumulative_return|win_rate|sharpe|max_drawdown|"
                      r"excess_vs_policy_rate|real_return)$", r"^benchmark_difference_vs_xu100_base_cost$",
                      r"^difference_vs_policy_rate_base_cost$", r"^walk_forward\.folds_beating"],
-    "rank_sector_relative_strength": [r"most_lagging$", r"sector_median_return$", r"sector_strong$",
-                                      r"\.(lag_vs_sector_median|is_laggard|return)$", r"xu100_return$"],
+    "rank_sector_relative_strength": [r"most_lagging$", r"most_lagging_in_strong_sector$", r"sector_median_return$",
+                                      r"sector_strong$", r"strong_sectors$",
+                                      r"\.(lag_vs_sector_median|is_laggard|return|sector)$", r"xu100_return$"],
     # doc sections 8 and 13: event count, bounce/failure count, reversal strength over 1/3/5/10 days, single vs
     # combined conditions, events whose forward window is not complete yet
     "detect_reversal_events": [r"^n_episodes$", r"^n_event_days$", r"^conditions\.ALL\.(success_rate_5d|success_5d|"

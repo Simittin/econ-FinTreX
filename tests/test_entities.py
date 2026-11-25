@@ -179,3 +179,13 @@ def test_the_exit_is_only_in_select_universe(tmp_path):
     from bist_harness.tools import param_choices
     from bist_harness.harness.states import NOT_IN_UNIVERSE
     assert NOT_IN_UNIVERSE not in param_choices()["sector"]          # the tools' own sector lists are unchanged
+
+
+def test_a_universe_wide_question_selects_the_study_stocks(tmp_path):
+    from bist_harness.sector import ALL_SECTORS
+    s = AnalysisSession("BIST 100'de güçlü bir sektörün gerisinde kalan hisseler hangileri?", db_path=tmp_path / "u.db")
+    s.step("advance")
+    r = s.step("select_universe", {"sector": ALL_SECTORS})
+    assert r["ok"] and s.universe["sector_group"] == ALL_SECTORS
+    assert set(s.universe["tickers"]) == set(load_universe("core")["ticker"]) and not s.blocked
+

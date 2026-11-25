@@ -79,3 +79,12 @@ def test_numbers_of_a_shown_warning_may_be_quoted():
     ok = "Getiri %-7 oldu (E1); dilimlerde 10'dan az işlem var (E1)."
     assert E.check_citations(ok, ev, "q", sup, notes) == []
     assert E.check_citations(ok, ev, "q", sup, {}) != []
+
+
+def test_scientific_notation_is_read_at_its_own_precision():
+    """Small tool values are shown as '-4e-05'; the model copies them. Read as written, not as '-4'."""
+    assert E._tokens("Getiri -4e-05 oldu (E3).") == ["-4e-05"]
+    assert E.check_explanation("Net getiri -4e-05 (E3).", [-4e-05], set(), {"E3"}) == []
+    assert E.check_explanation("Net getiri -5e-05 (E3).", [-4e-05], set(), {"E3"}) != []    # not loose
+    assert E.check_explanation("Net getiri 1e-01 (E3).", [-4e-05], set(), {"E3"}) != []
+

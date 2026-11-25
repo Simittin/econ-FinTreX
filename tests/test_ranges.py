@@ -28,3 +28,15 @@ def test_tools_refuse_negative_windows_and_horizons():
     assert "positive" in tools.calculate_fundamental_change(ticker="TUPRS", horizons=[-5])["error"]
     assert "positive" in tools.run_backtest(strategy={"type": "sector_catchup", "sector": "Perakende",
                                                       "window": -5})["error"]
+
+
+def test_the_fundamental_rule_is_backtested_from_kap_event_days():
+    """Doc sections 14 and 18: buy after the KAP disclosure of an IMPROVING quarter, hold N days."""
+    r = tools.run_backtest(strategy={"type": "fundamental_event", "tickers": ["TUPRS", "BIMAS"], "hold": 20},
+                           start="2024-01-01", end="2026-09-10")
+    assert "error" not in r and r["n_signals"] >= 1 and r["hold_days"] == 20
+    assert "positive" in tools.run_backtest(strategy={"type": "fundamental_event", "tickers": ["TUPRS"],
+                                                      "hold": 0})["error"]
+    assert "label" in tools.run_backtest(strategy={"type": "fundamental_event", "tickers": ["TUPRS"],
+                                                   "label": "GOOD"})["error"]
+

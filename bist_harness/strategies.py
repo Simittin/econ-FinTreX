@@ -13,10 +13,10 @@ import pandas as pd
 
 from . import config
 from .backtest import run_backtest
-from .data import get_close_panel, get_index_history, get_stock_history
+from .data import get_stock_history
 from .events import EVENT_FAMILIES, condition_query, detect_reversal_events
 from .patterns import _parse
-from .sector import catchup_events, resolve_group
+from .sector import resolve_group
 from .variants import VARIANTS, filter_signals
 
 
@@ -38,14 +38,27 @@ def _technical_signals(spec, start, end) -> pd.DataFrame:
 
 
 def _catchup_signals(spec, start, end) -> pd.DataFrame:
-    _, members = resolve_group(spec.get("sector"), spec.get("tickers"))
-    panel = get_close_panel(members, warmup=True).dropna(how="all")
-    xu = get_index_history(warmup=True)["close"]
-    ev = catchup_events(panel, xu, spec.get("window", 20), spec.get("lag_threshold", -0.05),
-                        forward=(spec.get("hold", 10),), require_strong_sector=spec.get("require_strong_sector", True),
-                        only_worst=spec.get("only_worst", True), episode_gap=spec.get("episode_gap", 10),
-                        start=start, end=end)
+    from .sector import sector_catchup_events
+    _, _, ev = sector_catchup_events(spec.get("sector"), spec.get("tickers"), spec.get("window", 20),
+                                     spec.get("lag_threshold", -0.05), forward=(spec.get("hold", 10),),
+                                     require_strong_sector=spec.get("require_strong_sector", True),
+                                     only_worst=spec.get("only_worst", True), episode_gap=spec.get("episode_gap", 10),
+                                     start=start, end=end)
     return ev[["date", "ticker"]] if len(ev) else pd.DataFrame(columns=["date", "ticker"])
+
+
+def _fundamental_signals(spec, start, end) -> pd.DataFrame:
+    """Signals on the KAP event day of every quarter with the spec's label (fundamentals.classify_quarter_improvement:
+    the label of a quarter uses only reports published by its own disclosure)."""
+    from .fundamentals import classify_quarter_improvement
+    label, rows = spec.get("label", "IMPROVING"), []
+    s, e = pd.Timestamp(start or config.ANALYSIS_START), pd.Timestamp(end or config.AS_OF)
+    for t in spec["tickers"]:
+        q = classify_quarter_improvement(str(t).upper())
+        if len(q):
+            q = q[(q["label"] == label) & (pd.to_datetime(q["event_day"]) >= s) & (pd.to_datetime(q["event_day"]) <= e)]
+            rows += [{"date": pd.Timestamp(d), "ticker": str(t).upper()} for d in q["event_day"]]
+    return pd.DataFrame(rows, columns=["date", "ticker"])
 
 
 def _weekday_signals(spec, start, end) -> tuple[pd.DataFrame, int]:
@@ -76,6 +89,10 @@ STRATEGY_TYPES = {
                                                                        "hold": 10, "require_strong_sector": True,
                                                                        "only_worst": True, "episode_gap": 10}},
     "weekday": {"required": ["ticker", "pattern"], "optional": {}},
+    # doc sections 14 and 18: the fundamental rule backtested like every other rule. Signal = the KAP event day
+    # of every quarter with this label (published by 18:00: that day, else the next session), entry at the next
+    # open, so only information public at the signal is used.
+    "fundamental_event": {"required": ["tickers"], "optional": {"label": "IMPROVING", "hold": 20}},
 }
 
 
@@ -115,6 +132,12 @@ def validate_spec(spec: dict) -> None:
         validate_spec({**{k: v for k, v in base.items() if k != "variant"}, "type": "technical_event"})
     elif kind == "sector_catchup":
         resolve_group(spec.get("sector"), spec.get("tickers"))
+    elif kind == "fundamental_event":
+        from .fundamentals import QUARTER_LABELS
+        if not isinstance(spec["tickers"], (list, tuple)):
+            raise ValueError("fundamental_event needs tickers = a list such as ['TUPRS']")
+        if spec.get("label", "IMPROVING") not in QUARTER_LABELS[:2]:
+            raise ValueError(f"label must be one of {list(QUARTER_LABELS[:2])}")
     else:
         if _parse(spec["pattern"])[0] != "weekday":
             raise ValueError("weekday strategy needs a weekday-anchored pattern, e.g. 'MON-,TUE- => THU+'")
@@ -147,6 +170,8 @@ def strategy_signals(spec: dict, start, end) -> tuple[pd.DataFrame, int, list[st
     if kind == "sector_catchup":
         return _catchup_signals(spec, start, end), spec.get("hold", 10), \
             resolve_group(spec.get("sector"), spec.get("tickers"))[1]
+    if kind == "fundamental_event":
+        return _fundamental_signals(spec, start, end), spec.get("hold", 20), [t.upper() for t in spec["tickers"]]
     sig, hold = _weekday_signals(spec, start, end)
     return sig, hold, [spec["ticker"].upper()]
 

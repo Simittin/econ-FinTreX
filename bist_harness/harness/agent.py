@@ -25,6 +25,7 @@ from pathlib import Path
 
 from .. import config, tools
 from . import evidence as E
+from ..sector import ALL_SECTORS
 from ..tools import ENVELOPE_KEYS, NOISE_KEYS, PREVIEW_LINES, RESULT_FIELDS, output_notes
 from .session import DATE_PARAMS, AnalysisSession
 from .states import (ACTIONS, DEFAULT_DB, NOT_EVIDENCE_TOOLS, NOT_IN_UNIVERSE, STATE_TOOLS, STATES,
@@ -66,14 +67,12 @@ ACTION_DOCS = {
     "advance": "Move to the next state, or to a later state `to`, skipping states this question does not need "
                "(`reason` required when skipping). Mandatory states cannot be skipped. From BUILD_EVIDENCE.."
                "RUN_BACKTEST you may go back to an analysis state.",
-    "select_universe": "Choose the focus `tickers` (list) and/or a `sector`. `end` = the date the question asks about "
-                       f"(YYYY-MM-DD, at most {config.AS_OF}). When the question writes dates, declare them instead "
-                       "in `question_dates` (one {quote, first_day, last_day} per date) with `date_role` (AS_OF, "
-                       "SINCE or DURING); the harness checks them and sets the period. Leave `start` empty: "
-                       "statistics and backtests need the full history (a "
-                       "'20-day window' is a tool parameter, not the analysis period). A question about stocks needs "
-                       f"no sector. Only if the question asks about a SECTOR that is not in the list: "
-                       f"sector='{NOT_IN_UNIVERSE}'. Call it once.",
+    "select_universe": "Choose the focus `tickers` (list) and/or a `sector`. The harness reads the question's dates "
+                       "and sets the period; `question_dates` / `date_role`, when offered, give only what it cannot "
+                       f"read. Without a date in the question: `end` = the date asked about (at most {config.AS_OF}); "
+                       "leave `start` empty (statistics and backtests need the full history). Sector: none for a "
+                       f"question about stocks; '{ALL_SECTORS}' for the whole market or every sector; "
+                       f"'{NOT_IN_UNIVERSE}' only for one sector that is not in the list. Call it once.",
     "plan_analysis": "Plan the analysis once, right after select_universe: `states` = ONLY the optional analysis "
                      "states this question needs; the others are skipped. CALCULATE_TECHNICALS: indicator values "
                      "and support/resistance on a date. RUN_SECTOR_RELATIVE_ANALYSIS: sector lag and ranking. "
@@ -110,6 +109,7 @@ def _json_type(tp) -> dict:
 def _field_schemas() -> dict:
     """Schema of every strategy field. The closed sets come from tools.param_choices, the same source as the
     tool descriptions (free text let qwen2.5:7b write "CLOSE > EMA(20) AND CLOSE < EMA(50)" eight times)."""
+    from ..fundamentals import QUARTER_LABELS
     from ..patterns import pattern_schema
     from ..variants import VARIANTS
     ch = tools.param_choices()
@@ -122,6 +122,7 @@ def _field_schemas() -> dict:
             "lag_threshold": {"type": "number"}, "require_strong_sector": {"type": "boolean"},
             "only_worst": {"type": "boolean"}, "episode_gap": {"type": "integer"}, "ticker": {"type": "string"},
             "pattern": pattern_schema(weekday_only=True),
+            "label": {"type": "string", "enum": list(QUARTER_LABELS[:2])},
             "name": {"type": "string"},
             "base": {"type": "object", "additionalProperties": False, "required": ["tickers", "event"],
                      "properties": {k: v for k, v in technical.items() if k != "variant"}}}
@@ -184,6 +185,10 @@ def offered_functions(s: AnalysisSession) -> list[dict]:
     choices = tools.param_choices((s.universe or {}).get("tickers")) if enforce else None
     out = [function_schema(n, tools.REGISTRY[n], tools.REGISTRY[n].__doc__ or n, enforce, choices, s.cfg.tool_doc_chars)
            for n in s.allowed_tools() if n not in skip]
+    if enforce:
+        for f in out:
+            if f["function"]["name"] in tools.HARNESS_FILLED:     # the harness fills its arguments
+                f["function"]["parameters"] = {"type": "object", "properties": {}, "required": []}
     if enforce and s.tool_dates:
         # the date range of a call comes from the question: its dates are the only values (or none: the
         # harness then uses the question's period)
@@ -209,21 +214,28 @@ def offered_functions(s: AnalysisSession) -> list[dict]:
                     sec["enum"] = [*sec["enum"], NOT_IN_UNIVERSE]
             if a == "select_universe" and enforce:
                 props = f["function"]["parameters"]["properties"]
+                props.pop("question_dates", None)
+                props.pop("date_role", None)
                 if s.date_spans and not s.blocked:
-                    # the model reads the question's dates and declares them; the harness verifies them and
-                    # derives end and start (a free `start` / `end` is not offered)
+                    # the harness reads the question's dates and derives end and start (a free `start` / `end` is
+                    # not offered); the model declares only what needs the language: a date with several readings
+                    # or none, and the role of a single date
                     props.pop("end", None)
                     props.pop("start", None)
-                    day = {"anyOf": [{"type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}$"}, {"type": "null"}]}
-                    props["question_dates"] = {"type": "array", "minItems": 1, "items": {
-                        "type": "object", "additionalProperties": False, "required": ["quote", "first_day", "last_day"],
-                        "properties": {"quote": {"type": "string", "maxLength": 80}, "first_day": day, "last_day": day}}}
-                    props["date_role"] = {"type": "string", "enum": ["AS_OF", "SINCE", "DURING"]}
+                    need = set()
+                    if s.dates_to_declare:
+                        day = {"anyOf": [{"type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}$"}, {"type": "null"}]}
+                        props["question_dates"] = {"type": "array", "minItems": 1, "items": {
+                            "type": "object", "additionalProperties": False,
+                            "required": ["quote", "first_day", "last_day"],
+                            "properties": {"quote": {"type": "string", "maxLength": 80}, "first_day": day,
+                                           "last_day": day}}}
+                        need.add("question_dates")
+                    if len(s.date_spans) == 1:
+                        props["date_role"] = {"type": "string", "enum": ["AS_OF", "SINCE", "DURING"]}
+                        need.add("date_role")
                     f["function"]["parameters"]["required"] = sorted(
-                        set(f["function"]["parameters"]["required"]) | {"question_dates", "date_role"})
-                else:
-                    props.pop("question_dates", None)
-                    props.pop("date_role", None)
+                        set(f["function"]["parameters"]["required"]) | need)
             if a == "commit_evidence" and enforce:
                 # only (call, path) pairs that exist: one alternative per call with that call's listed paths
                 # (qwen2.5:7b invented 'lag_vs_xu100' 8 times although the error listed the real fields)
@@ -371,15 +383,20 @@ def _discriminating(focus: dict | None, paths: list[str]) -> dict | None:
 def _row_key(rows: list[dict], columns: list[str]) -> str | None:
     """The column that names a row in a path ('[period=2026/Q2]'): the first one whose values are distinct, so
     that the path selects exactly ONE row (observed: news rows named by their publication time, which two
-    disclosures can share; false_positive_examples named by a ticker that occurs twice). Identifier-like values
-    (text, whole numbers) are preferred; None when no column is distinct (rows are then named by position)."""
+    disclosures can share; false_positive_examples named by a ticker that occurs twice). A row is named by a
+    name: text first, then whole numbers, then any distinct value; the column order is no guide, because a
+    logged output has its keys sorted (observed: peers named by rank_in_sector instead of ticker). None when no
+    column is distinct (rows are then named by position)."""
     def distinct(c):
         vals = [r.get(c) for r in rows]
         return all(isinstance(v, (str, int, float)) and not isinstance(v, bool) for v in vals) and \
             len({str(v) for v in vals}) == len(vals)
     cols = [c for c in columns if all(c in r for r in rows) and distinct(c)]
-    named = [c for c in cols if all(isinstance(r[c], (str, int)) for r in rows)]
-    return (named or cols or [None])[0]
+    for kind in (str, int):
+        named = [c for c in cols if all(isinstance(r[c], kind) for r in rows)]
+        if named:
+            return named[0]
+    return (cols or [None])[0]
 
 
 def path_preview(output: dict, limit: int = 45, tool: str | None = None, focus: dict | None = None) -> list[str]:

@@ -23,6 +23,11 @@ def catchup_bt(hit=0.6, n=20, hold=10, xu=0.1, pr=0.1):
             "scenarios": {"base": {}}}
 
 
+def fund_bt(win=0.7, avg=0.02, n=12):
+    return {"spec": {"type": "fundamental_event"}, "n_trades": n,
+            "scenarios": {"base": {"win_rate": win, "avg_trade_net_return": avg}}}
+
+
 def tech_bt(win=0.6, avg=0.01, n=20):
     return {"spec": {"type": "technical_event"}, "n_trades": n, "scenarios": {"base": {"win_rate": win,
                                                                                        "avg_trade_net_return": avg}}}
@@ -72,12 +77,17 @@ def test_technical_reversal_rules():
 
 
 def test_fundamental_rules_and_notes_never_block():
-    ok = {"C1": call("C1", "calculate_fundamental_change", fund())}
+    ok = {"C1": call("C1", "calculate_fundamental_change", fund()), "C9": call("C9", "run_backtest", fund_bt())}
     assert FU not in blocking(ok)
-    assert blocking({"C1": call("C1", "calculate_fundamental_change", fund(label="UNDETERMINED"))})[FU] == \
+    # the improving-quarter rule is verified by its own backtest (doc sections 14, 18), like every candidate
+    assert blocking({"C1": call("C1", "calculate_fundamental_change", fund())})[FU] == ["NO_FUNDAMENTAL_VERIFICATION"]
+    assert blocking({**ok, "C9": call("C9", "run_backtest", fund_bt(win=0.4))})[FU] == \
+        ["FUNDAMENTAL_BACKTEST_NOT_SUPPORTED"]
+    assert blocking({**ok, "C1": call("C1", "calculate_fundamental_change", fund(label="UNDETERMINED"))})[FU] == \
         ["LATEST_QUARTER_NOT_IMPROVING"]
     notes = find_contradictions({"C1": call("C1", "calculate_fundamental_change", fund(mean=-0.02)),
-                                 "C2": call("C2", "run_backtest", catchup_bt(xu=-0.3, pr=-0.5))})
+                                 "C2": call("C2", "run_backtest", catchup_bt(xu=-0.3, pr=-0.5)),
+                                 "C9": call("C9", "run_backtest", fund_bt())})
     assert {f["rule"] for f in notes["info"]} == {"IMPROVEMENT_NOT_REWARDED", "UNDERPERFORMED_XU100",
                                                   "BELOW_POLICY_RATE"}
     assert FU not in notes["blocking"]
@@ -162,12 +172,13 @@ def test_committed_evidence_must_support_the_candidate(tmp_path):
 
 def test_fundamental_support_must_be_the_latest_quarter(tmp_path):
     calls = {"C1": call("C1", "calculate_fundamental_change", {"quarters": {"columns": ["period", "label"], "rows": [
-        ["2026/Q1", "IMPROVING"], ["2026/Q2", "IMPROVING"]]}})}
+        ["2026/Q1", "IMPROVING"], ["2026/Q2", "IMPROVING"]]}}), "C2": call("C2", "run_backtest", fund_bt())}
     s = _session_with(tmp_path, calls, [])
     old = {"tool": "calculate_fundamental_change", "call_id": "C1", "path": "quarters[period=2026/Q1].label",
            "value": "IMPROVING", "args": {}, "meaning": ""}
-    reaction = {**old, "path": "group_comparison.IMPROVING.abn_vs_xu100_5d.mean", "value": 0.01}
-    s.evidence = {"E1": old, "E2": reaction, "E3": {**old, "tool": "run_backtest"}}
+    verified = {"tool": "run_backtest", "call_id": "C2", "path": "scenarios.base.win_rate", "value": 0.7,
+                "args": {}, "meaning": ""}
+    s.evidence = {"E1": old, "E2": verified}
     assert FU not in s.legal_actions()                                       # an older quarter does not count
     s.evidence["E1"] = {**old, "path": "quarters[period=2026/Q2].label"}
     assert FU in s.legal_actions()
@@ -216,13 +227,14 @@ def test_a_candidate_needs_its_historical_verification_committed(tmp_path):
     calls["C3"] = call("C3", "run_backtest", tech_bt(avg=-0.01))
     s.evidence["E3"] = _ev("C3", "run_backtest", "scenarios.base.win_rate", 0.6)
     assert TR not in s.legal_actions()
-    # fundamental: the improving latest quarter alone is not enough; its historical reaction must be committed
+    # fundamental: the improving latest quarter alone is not enough; the backtest of the improving-quarter rule
+    # must be committed, not an unrelated (technical) one
     calls["C4"] = call("C4", "calculate_fundamental_change", fund())
+    calls["C5"] = call("C5", "run_backtest", fund_bt())
     s.evidence = {"E1": _ev("C4", "calculate_fundamental_change", "quarters[period=2026/Q2].label", "IMPROVING"),
                   "E3": _ev("C2", "run_backtest", "scenarios.base.win_rate", 0.6)}
     assert "VERIFICATION_NOT_COMMITTED" in [f["rule"] for f in s.contradictions()["blocking"][FU]]
-    s.evidence["E2"] = _ev("C4", "calculate_fundamental_change", "group_comparison.IMPROVING.abn_vs_xu100_5d.mean",
-                           0.01)
+    s.evidence["E2"] = _ev("C5", "run_backtest", "scenarios.base.win_rate", 0.7)
     assert FU in s.legal_actions()
 
 
@@ -271,3 +283,14 @@ def test_catch_up_backtest_must_test_the_committed_window(tmp_path):
     windows = {"20d": _w(True, True)}
     s = _catchup_session(tmp_path, windows, "windows.20d.peers[ticker=A].lag_vs_sector_median", bt_window=60)
     assert CU not in s.legal_actions() and "CATCHUP_WINDOW_MISMATCH" in _rules(s)
+
+
+def test_a_universe_wide_lag_is_judged_on_the_stocks_own_sector(tmp_path):
+    """With ALL_SECTORS each stock carries its own sector's strength; the window has none of its own."""
+    windows = {"20d": {"peers": [{"ticker": "A", "is_laggard": True, "sector_strong": True},
+                                 {"ticker": "B", "is_laggard": True, "sector_strong": False}]}}
+    s = _catchup_session(tmp_path, windows, "windows.20d.peers[ticker=A].lag_vs_sector_median")
+    assert CU in s.legal_actions()
+    s = _catchup_session(tmp_path, windows, "windows.20d.peers[ticker=B].lag_vs_sector_median")
+    assert CU not in s.legal_actions() and "CATCHUP_SITUATION_NOT_COMMITTED" in _rules(s)
+

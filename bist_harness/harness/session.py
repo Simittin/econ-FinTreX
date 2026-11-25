@@ -22,6 +22,7 @@ import pandas as pd
 
 from .. import config, quality, tools
 from ..data import load_universe
+from ..sector import ALL_SECTORS
 from . import dates as D
 from . import evidence as E
 from .contradictions import find_contradictions, unsupported_candidates
@@ -368,18 +369,23 @@ class AnalysisSession:
                 hint = ("Call select_universe: tickers and/or sector; end = the date the question asks about; leave "
                         "start empty so that the full history (statistics, backtests) is used.")
                 if self.date_spans and not self.blocked:
-                    hint += (f" The question writes dates: {self.date_spans}. Declare each in question_dates as "
-                             "{quote: the words of the question, first_day, last_day} (YYYY-MM-DD; a year or a "
-                             "month spans its first to last day; both null if the quote is not a date), and give "
-                             "date_role: AS_OF (the situation on the last day), SINCE (from the first day to the "
-                             f"data end {config.AS_OF}) or DURING (from the first to the last day). The harness "
-                             "checks the declaration against the question and sets start and end from it.")
+                    hint += f" The harness reads the question's dates {self.date_spans} and sets start and end."
+                    if self.dates_to_declare:
+                        hint += (f" It cannot read {self.dates_to_declare} alone: declare each in question_dates "
+                                 "as {quote: the words of the question, first_day, last_day} (YYYY-MM-DD; one day: "
+                                 "first_day = last_day).")
+                    if len(self.date_spans) == 1:
+                        hint += (" The question has one date: give date_role AS_OF (it asks about the situation "
+                                 "on that date), SINCE (about the period from that date to the data end "
+                                 f"{config.AS_OF}) or DURING (about that month or year itself).")
                 return hint
             if self.plan is None and self.cfg.enforce_states:
                 return ("The universe is selected. Call plan_analysis(states=[...]) with ONLY the analysis states this "
                         f"question needs, from {PLANNABLE}; the others will be skipped. Then call advance.")
             return "Call advance."
         if s in REQUIRED_TOOL and not self._has_run(REQUIRED_TOOL[s]):
+            if REQUIRED_TOOL[s] in tools.HARNESS_FILLED and self.cfg.enforce_states:
+                return f"Call {REQUIRED_TOOL[s]} with no arguments: {tools.HARNESS_FILLED[REQUIRED_TOOL[s]]}."
             return f"Call {REQUIRED_TOOL[s]} (mandatory in this state), with the rule or tickers behind the question."
         if s == "CHECK_DATA_QUALITY":
             return "Data quality checked. Call advance (or advance(to=..., reason=...) to the next state you need)."
@@ -446,6 +452,11 @@ class AnalysisSession:
             return self._result(False, "TOOL_NOT_ALLOWED_IN_STATE",
                                 f"'{name}' belongs to {home}; tools allowed in {self.state}: {self.allowed_tools()}",
                                 "tool", name, args)
+        if name in tools.HARNESS_FILLED and self.cfg.enforce_states:
+            plan, per = self.plan or [], self.period or {}
+            args = {"tickers": list((self.universe or {}).get("tickers", [])), "start": per.get("start"),
+                    "end": per.get("end"), "needs_fundamentals": "LOAD_FUNDAMENTALS" in plan,
+                    "needs_macro": "LOAD_MACRO_CONTEXT" in plan}
         hidden = sorted(set(args) & set(tools.HIDDEN_FROM_MODEL)) if self.cfg.enforce_states else []
         if hidden:
             return self._result(False, "BAD_ARGUMENTS", f"{hidden} cannot be set in the harness: "
@@ -642,6 +653,8 @@ class AnalysisSession:
                 notes.append(f"sector {group} does not contain {[t for t in named if t not in members]}; peer group "
                              f"= {'their own sector ' + own[0] if len(own) == 1 else 'none (different sectors)'}")
                 group, members = resolve_group(own[0]) if len(own) == 1 else (None, [])
+        if group == ALL_SECTORS and not focus:
+            focus = list(load_universe("core")["ticker"])   # the universe-wide scan: the study's own stocks
         focus = focus or members
         if outside:
             new_issues.append(quality._issue("SECTOR_NOT_IN_UNIVERSE",
@@ -727,16 +740,27 @@ class AnalysisSession:
                     "tickers (a question about stocks needs no sector)")
         return None
 
+    @property
+    def dates_to_declare(self) -> list[str]:
+        """Date-like places of the question the harness cannot read alone: several readings ('9/10/2026': 10
+        September or 9 October) or none ('10 Eylül': no year). Every other date has one reading, which the harness
+        takes itself (dates.py: CLDR data, no formats written by hand). Observed: asked to declare every date,
+        qwen2.5:7b attached the period '01.01.2024 – 10.09.2026' to the quote '01.01.2024' and the session was
+        aborted; declaring a date the harness reads exactly only gave the model a chance to get it wrong."""
+        return [sp.text for sp in D.date_spans(self.question) if len(sp.readings) != 1]
+
     def _read_dates(self, declared, role) -> tuple[str | None, tuple | None]:
-        """Verify the model's reading of the question's dates; (problem, (analysis date, period start or None,
-        days, note)). Every date-like place of the question must be quoted; a quote without any date-like
-        place ('geçen yıl') cannot be checked, so it is accepted only when the question writes no date at all.
+        """The question's dates; (problem, (analysis date, period start or None, days, note)). A date with one
+        reading is read by the harness; the model declares the others (dates_to_declare) and may declare any,
+        each declaration checked against what the question writes (dates.check_declaration). A quote without any
+        date-like place ('geçen yıl') cannot be checked, so it is accepted only when the question writes no date.
         One date or period needs its role: AS_OF (the analysis date is its last day, the start is free), SINCE
         (from its first day to the data end) or DURING (its first to last day). Several dates form the period
         from the earliest to the latest. A period running past the data end is read up to the data end."""
+        declared = [] if declared is None else declared
         if not isinstance(declared, list) or not all(isinstance(x, dict) for x in declared):
-            return ("question_dates must be a list of {quote, first_day, last_day}, one per date the question "
-                    f"writes: {self.date_spans}"), None
+            return ("question_dates must be a list of {quote, first_day, last_day} for the dates "
+                    f"{self.dates_to_declare}"), None
         spans = D.date_spans(self.question)
         covered, intervals = [], []
         for x in declared:
@@ -750,9 +774,16 @@ class AnalysisSession:
             covered += [m.span() for m in re.finditer(re.escape(quote), self.question)]
             if first is not None:
                 intervals.append((first, last if first > config.AS_OF else min(last, config.AS_OF), quote))
-        missing = [sp.text for sp in spans if not any(a <= sp.start and sp.end <= b for a, b in covered)]
+        undeclared = [sp for sp in spans if not any(a <= sp.start and sp.end <= b for a, b in covered)]
+        missing = [sp for sp in undeclared if len(sp.readings) != 1]
         if missing:
-            return f"the question also writes {missing}: declare every date it writes", None
+            return "; ".join(f"declare '{sp.text}' in question_dates: " + (
+                " or ".join(f"first_day = last_day = {a}" if a == b else f"first_day = {a}, last_day = {b}"
+                            for a, b in sp.readings) if sp.readings else "its year is not written: give the day")
+                for sp in missing), None
+        for sp in undeclared:                          # one reading: the harness reads it
+            a, b = sp.readings[0]
+            intervals.append((a, b if a > config.AS_OF else min(b, config.AS_OF), sp.text))
         if not intervals:
             return None, None
         days = sorted({d for a, b, _ in intervals for d in (a, b)})

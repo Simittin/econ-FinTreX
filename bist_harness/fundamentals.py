@@ -381,6 +381,10 @@ _TEST = {"up": lambda d, t: d > t, "down": lambda d, t: d < -t,
          "not_up": lambda d, t: d <= t, "not_down": lambda d, t: d >= -t}
 
 
+# The labels a disclosed quarter can get (classify_quarter_improvement); the single source for the strategy.
+QUARTER_LABELS = ("IMPROVING", "NOT_IMPROVING", "UNDETERMINED")
+
+
 def classify_quarter_improvement(ticker: str, start=None, end=None) -> pd.DataFrame:
     """Label every disclosed quarter IMPROVING / NOT_IMPROVING / UNDETERMINED with the reason."""
     full = get_fundamental_metrics(ticker)

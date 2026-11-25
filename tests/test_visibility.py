@@ -205,3 +205,42 @@ def test_the_model_sees_the_news_themselves():
     assert any(p.startswith("events[") and p.endswith(".summary") for p in shown)   # what the disclosure says
     assert any(p.startswith("events[") and p.endswith(".category") for p in shown)
 
+
+def test_the_universe_wide_scan_compares_each_stock_with_its_own_sector():
+    """Doc section 33: 'which stocks lag a strong sector in the BIST 100?' needs every sector at once."""
+    from bist_harness.sector import ALL_SECTORS
+    out = tools.rank_sector_relative_strength(sector=ALL_SECTORS, date="2026-09-10", windows=[20])
+    w = out["windows"]["20d"]
+    assert w["n_sectors"] > 10 and len(w["peers"]) == len(out["members"])
+    lags = [p["lag_vs_sector_median"] for p in w["peers"]]
+    assert lags == sorted(lags)                                            # the most lagging of the universe first
+    assert all({"sector", "sector_strong", "sector_median_return"} <= set(p) for p in w["peers"])
+    first_strong = next(p for p in w["peers"] if p["sector_strong"])
+    assert w["most_lagging_in_strong_sector"] == first_strong["ticker"]
+    shown = _shown("rank_sector_relative_strength", {"sector": ALL_SECTORS, "windows": [20]})
+    assert "windows.20d.most_lagging_in_strong_sector" in shown and any(p.endswith(".sector") for p in shown)
+
+
+
+def test_rows_are_named_by_a_name_also_in_a_logged_output():
+    """A logged output has its keys sorted: peers were then named [rank_in_sector=3] instead of [ticker=MGROS]."""
+    import json
+    from bist_harness.harness.store import dumps
+    out = json.loads(dumps(tools.rank_sector_relative_strength(tickers=["BIMAS", "MGROS", "MAVI"], windows=[10])))
+    shown = [ln.split(" = ", 1)[0] for ln in path_preview(out, 16, "rank_sector_relative_strength")]
+    peers = [p for p in shown if ".peers[" in p]
+    assert peers and all(".peers[ticker=" in p for p in peers)
+
+
+def test_a_ticker_list_with_all_sectors_does_not_make_one_peer_group():
+    """Observed: ALL_SECTORS given with the 30 study stocks ranked them as ONE peer group (one 'sector median'
+    across 30 sectors). The list only selects the stocks reported; each keeps its own sector."""
+    from bist_harness.sector import ALL_SECTORS
+    some = ["GUBRF", "ASELS", "AKBNK", "BIMAS"]
+    out = tools.rank_sector_relative_strength(sector=ALL_SECTORS, tickers=some, date="2026-06-30", windows=[20])
+    w = out["windows"]["20d"]
+    assert "sector_median_return" not in w and {p["ticker"] for p in w["peers"]} == set(some)
+    full = tools.rank_sector_relative_strength(sector=ALL_SECTORS, date="2026-06-30", windows=[20])["windows"]["20d"]
+    own = {p["ticker"]: p["lag_vs_sector_median"] for p in full["peers"]}
+    assert all(p["lag_vs_sector_median"] == own[p["ticker"]] for p in w["peers"])    # the same own-sector lags
+
