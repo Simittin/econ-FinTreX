@@ -383,7 +383,7 @@ def get_speech_features(source_id: str | None = None) -> dict:
 def run_backtest(strategy: dict, start: str | None = None, end: str | None = None,
                  walk_forward_folds: int = 3) -> dict:
     """Backtest a strategy spec with next-open execution, 4 cost scenarios and XU100 / buy-and-hold
-    benchmarks. strategy.type: 'technical_event' | 'sector_catchup' | 'weekday'.
+    benchmarks. strategy.type: 'technical_event' | 'sector_catchup' | 'weekday' | 'fundamental_event'.
     For 'sector_catchup' the output also has the catch-up study (5/10/20-day hit rate, gap-closed rate,
     false positives)."""
     from .sector import laggard_catchup_study

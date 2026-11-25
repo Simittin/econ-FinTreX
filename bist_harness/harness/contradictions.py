@@ -133,6 +133,16 @@ def _fundamental(calls: dict) -> list[dict]:
             out.append(_finding("LATEST_QUARTER_NOT_IMPROVING", a, latest[-1][0],
                                 "the latest disclosed quarter is not IMPROVING ("
                                 + "; ".join(f"{cid} {p}: {lab}" for cid, p, lab in latest) + ")", True))
+    tests = [c for c in _ok_calls(calls, "run_backtest") if _strategy_type(c) == "fundamental_event"]
+    if not tests:
+        out.append(_finding("NO_FUNDAMENTAL_VERIFICATION", a, "", "no fundamental_event backtest verifies the "
+                                                                  "improving-quarter rule", True))
+    else:
+        res = [_backtest_supports(c) for c in tests]
+        if not any(ok for ok, _ in res):
+            out.append(_finding("FUNDAMENTAL_BACKTEST_NOT_SUPPORTED", a, tests[-1]["call_id"],
+                                "; ".join(d for _, d in res), True))
+    if changes:
         for c in changes:
             g = ((c["output"].get("group_comparison") or {}).get("IMPROVING") or {}).get("abn_vs_xu100_5d") or {}
             if g.get("mean") is not None and g["mean"] <= 0:
@@ -235,8 +245,8 @@ def _verifies(action: str, e: dict, c: dict) -> bool:
     if action == "TECHNICAL_REVERSAL_CANDIDATE":
         return c["tool"] == "run_backtest" and _strategy_type(c) in ("technical_event", "variants") \
             and _is_performance_path(p) and _backtest_supports(c)[0]
-    if action == "FUNDAMENTAL_IMPROVEMENT_CANDIDATE":   # post-disclosure reaction of improving quarters (section 14)
-        return c["tool"] == "calculate_fundamental_change" and p.startswith("group_comparison.IMPROVING.abn_vs_")
+    if action == "FUNDAMENTAL_IMPROVEMENT_CANDIDATE":   # the backtest of the improving-quarter rule (sections 14, 18)
+        return c["tool"] == "run_backtest" and _strategy_type(c) == "fundamental_event" and _is_performance_path(p)
     return False
 
 
@@ -246,8 +256,9 @@ VERIFICATION_NEEDED = {
     "TECHNICAL_REVERSAL_CANDIDATE": "a performance result of the supporting technical_event/variants backtest "
                                     "(scenarios.base.win_rate / cumulative_return / sharpe, a variant's result, or "
                                     "benchmark_difference_vs_xu100_base_cost)",
-    "FUNDAMENTAL_IMPROVEMENT_CANDIDATE": "the historical price reaction after improving quarters "
-                                         "(group_comparison.IMPROVING.abn_vs_xu100_5d.mean or similar)",
+    "FUNDAMENTAL_IMPROVEMENT_CANDIDATE": "a performance result of the fundamental_event backtest (buy after the "
+                                         "KAP disclosure of an IMPROVING quarter: scenarios.base.win_rate / "
+                                         "cumulative_return, or benchmark_difference_vs_xu100_base_cost)",
 }
 
 

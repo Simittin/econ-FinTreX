@@ -110,6 +110,7 @@ def _json_type(tp) -> dict:
 def _field_schemas() -> dict:
     """Schema of every strategy field. The closed sets come from tools.param_choices, the same source as the
     tool descriptions (free text let qwen2.5:7b write "CLOSE > EMA(20) AND CLOSE < EMA(50)" eight times)."""
+    from ..fundamentals import QUARTER_LABELS
     from ..patterns import pattern_schema
     from ..variants import VARIANTS
     ch = tools.param_choices()
@@ -122,6 +123,7 @@ def _field_schemas() -> dict:
             "lag_threshold": {"type": "number"}, "require_strong_sector": {"type": "boolean"},
             "only_worst": {"type": "boolean"}, "episode_gap": {"type": "integer"}, "ticker": {"type": "string"},
             "pattern": pattern_schema(weekday_only=True),
+            "label": {"type": "string", "enum": list(QUARTER_LABELS[:2])},
             "name": {"type": "string"},
             "base": {"type": "object", "additionalProperties": False, "required": ["tickers", "event"],
                      "properties": {k: v for k, v in technical.items() if k != "variant"}}}
