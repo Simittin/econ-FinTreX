@@ -4,11 +4,12 @@ The QUESTION's dates are read by the model (they are language: 'Haziran 2025 iti
 harness VERIFIES what the model declares (session.select_universe), the way it verifies the numbers of an
 explanation. What the harness can check without understanding the language:
 
-* where a text holds something date-like (date_spans):
+* where a text holds a date by its form (date_spans):
     - three numbers joined by one separator ('31.03.25', '2024-01-01', '9/10/2026');
     - a month name next to a number or to another month name ('Haziran 2025', '5 Ağustos', 'Ocak–Haziran 2025');
-    - a 4-digit year ('2025');
-  quarter labels such as '2026/Q2' are the name of a report, not a date (tool vocabulary, _PERIOD);
+  a 4-digit number alone is NOT a date by its form ('2025 yılında' or '2000 TL': only the words tell), so it
+  is left to the model, except that one which would be a year after the data end makes the question one about
+  the future (future_years: the safe side); quarter labels such as '2026/Q2' are the name of a report;
 * what such a span can mean (its readings): the calendar days or months its numbers and month names allow.
 
 Month names and the order of day, month and year come from the Unicode CLDR data (babel), for the locales the
@@ -179,11 +180,18 @@ def date_spans(text: str) -> list[Span]:
         spans.append(Span(a, b, text[a:b], "month", readings, set(years), set(months)))
         taken.append((a, b))
         i = hi + 1
-    for m in _YEAR.finditer(text):
-        if free(*m.span()):
-            y = int(m.group(1))
-            spans.append(Span(m.start(), m.end(), m.group(0), "year", [(f"{y}-01-01", f"{y}-12-31")], {y}, set()))
     return sorted(spans, key=lambda x: x.start)
+
+
+def future_years(text: str, as_of: str | None = None) -> list[str]:
+    """4-digit numbers standing alone that would be a year after `as_of` ('2027 hedefi'). A number alone is not
+    a date: '2025 yılında' and '2000 TL' differ only in their words, so it is never read as a period (the model
+    reads it). Only the safe side is taken: a number that could be a year after the data end makes the question
+    one about the future (observed: '2000 TL' read as the year 2000 moved the analysis to a period without data)."""
+    as_of = as_of or config.AS_OF
+    taken = [m.span() for m in PERIOD.finditer(text)] + [(s.start, s.end) for s in date_spans(text)]
+    return [m.group(1) for m in _YEAR.finditer(text)
+            if m.group(1) > as_of[:4] and all(m.end() <= a or m.start() >= b for a, b in taken)]
 
 
 def day_dates(text: str) -> list[str]:
@@ -192,10 +200,12 @@ def day_dates(text: str) -> list[str]:
 
 
 def future_spans(text: str, as_of: str | None = None) -> list[str]:
-    """Spans that lie after `as_of` in EVERY reading (a date, a month, a year), and quarter labels ending after it
-    (a report for a quarter that is not over cannot be published by `as_of`)."""
+    """Dates that lie after `as_of` in EVERY reading (a day, a month), numbers that would be a year after it
+    (future_years), and quarter labels ending after it (a report for a quarter that is not over cannot be
+    published by `as_of`)."""
     as_of = as_of or config.AS_OF
     out = [s.text for s in date_spans(text) if s.readings and all(a > as_of for a, _ in s.readings)]
+    out += future_years(text, as_of)
     for y, q in PERIOD.findall(text):
         if f"{y}-{int(q) * 3:02d}-30" > as_of:
             out.append(f"{y}/Q{q}")

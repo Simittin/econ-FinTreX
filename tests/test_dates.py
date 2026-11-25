@@ -28,8 +28,9 @@ def test_date_like_places_are_found_without_a_list_of_formats():
         assert D.day_dates(text) == [day], text
     assert spans("Haziran 2025 itibarıyla") == [("Haziran 2025", [("2025-06-01", "2025-06-30")])]
     assert spans("Ocak–Haziran 2025 döneminde") == [("Ocak–Haziran 2025", [("2025-01-01", "2025-06-30")])]
-    assert spans("2024-2025 döneminde") == [("2024", [("2024-01-01", "2024-12-31")]),
-                                           ("2025", [("2025-01-01", "2025-12-31")])]
+    # a number alone is not a date by its form: '2025 yılında' and '2000 TL' differ only in their words
+    assert spans("2024-2025 döneminde") == [] and spans("THYAO 2000 TL'nin altına düşer mi?") == []
+    assert D.future_spans("2027 hedefi") == ["2027"] and D.future_spans("THYAO 2000 TL") == []
 
 
 def test_order_comes_from_the_locale_data_and_stays_open_where_no_locale_fixes_it():
@@ -59,12 +60,11 @@ Q = "31.03.25 itibarıyla AKBNK; Haziran 2025 ve 01.01.2024 – 10.09.2026; 2024
 
 def test_a_declaration_must_agree_with_what_the_question_writes():
     ok = [("31.03.25", "2025-03-31", "2025-03-31"), ("Haziran 2025", "2025-06-01", "2025-06-30"),
-          ("01.01.2024 – 10.09.2026", "2024-01-01", AS_OF), ("2024-2025", "2024-01-01", "2025-12-31"),
-          ("5/10/20", None, None)]                                   # 2020: outside the data, may be 'not a date'
+          ("01.01.2024 – 10.09.2026", "2024-01-01", AS_OF), ("5/10/20", None, None)]                                   # 2020: outside the data, may be 'not a date'
     for quote, a, b in ok:
         assert D.check_declaration(Q, quote, a, b) is None, quote
     bad = [("31.03.25", "2025-05-31", "2025-05-31"), ("Haziran 2025", "2025-07-01", "2025-07-31"),
-           ("Haziran 2025", "2024-06-01", "2025-06-30"), ("2024-2025", "2024-01-01", "2026-12-31"),
+           ("Haziran 2025", "2024-06-01", "2025-06-30"),
            ("31.03.25", None, None), ("AKBNK geride", "2025-01-01", "2025-01-01"), ("31.03.25", "2025-03-31", "x")]
     for quote, a, b in bad:
         assert D.check_declaration(Q, quote, a, b), quote
