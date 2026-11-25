@@ -456,17 +456,30 @@ def path_preview(output: dict, limit: int = 45, tool: str | None = None, focus: 
     # (k+1)-th of any field, so a field with many lines (4 windows x peers, 5 variants) can never crowd another
     # field out of the limit (observed: scenarios.base, peer lags and the latest quarter were hidden;
     # tests/test_visibility.py).
-    keys, seen = [], {}
+    # Before that, the first line of EVERY result field (its most relevant one; a field about a window or horizon
+    # nobody asked for has none): relevance orders the fields, it must not remove one (observed: horizons=[1, 5,
+    # 20] in the call made every abnormal-return line relevant and no quarter label was shown, so 'is the latest
+    # quarter improving?' could not be answered).
+    info = []
     for i, (depth, line) in enumerate(lines):
         path = line.split(" = ", 1)[0]
-        hit = next((k for k, pat in enumerate(patterns) if pat.search(path)), len(patterns))
-        rel = _relevance(path, focus)
+        info.append((next((k for k, pat in enumerate(patterns) if pat.search(path)), len(patterns)),
+                     _relevance(path, focus), depth))
+    lead: dict[int, int] = {}
+    for i, (hit, rel, _) in enumerate(info):
+        if hit < len(patterns) and rel > 0 and (hit not in lead or rel > info[lead[hit]][1]):
+            lead[hit] = i
+    leads = set(lead.values())
+    keys, seen = [], {}
+    for i, (hit, rel, depth) in enumerate(info):
         nth = seen.get((rel, hit), 0)
         seen[(rel, hit)] = nth + 1
-        if hit == len(patterns):                                     # not a result field: after all of them
-            keys.append((1, -rel, 0, 0, depth, i))
+        if i in leads:
+            keys.append((0, 0, -rel, 0, hit, 0, i))
+        elif hit == len(patterns):                                   # not a result field: after all of them
+            keys.append((1, 1, -rel, 0, 0, depth, i))
         else:
-            keys.append((0, -rel, nth, hit, 0, i))
+            keys.append((0, 1, -rel, nth, hit, 0, i))
     return [lines[i][1] for i in sorted(range(len(lines)), key=lambda i: keys[i])[:limit]]
 
 

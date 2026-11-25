@@ -530,8 +530,8 @@ OPEN_PARAMS = {
 # is also capped: a small model with an 8k context loses the function-call format when the prompt overflows
 # (observed with qwen2.5:7b at ~6.6k tokens of PATHS).
 PREVIEW_LINES = {"run_backtest": 30, "rank_sector_relative_strength": 16, "detect_reversal_events": 20,
-              "test_weekday_pattern": 18, "calculate_fundamental_change": 30, "get_fundamental_metrics": 18,
-              "calculate_indicators": 10, "get_macro_context": 8, "find_support_resistance": 8,
+              "test_weekday_pattern": 24, "calculate_fundamental_change": 30, "get_fundamental_metrics": 18,
+              "calculate_indicators": 10, "get_macro_context": 10, "find_support_resistance": 8,
               "get_stock_history": 4, "get_index_history": 4, "get_news_events": 16}
 NOISE_KEYS = {"money", "execution", "spec", "trades_sample", "members", "sources", "config", "weekday_table",
               "incomplete_dates", "episode_dates", "counting_rule", "success_rule", "rule", "notes", "change_rule",
@@ -606,7 +606,12 @@ RESULT_FIELDS = {
                                r"failure_5d|n_complete|n_incomplete|mean_strength_5d)$", r"^expected_direction$",
                                r"^conditions\.[^.]+\.(success_rate_5d|n_complete)$",
                                r"^conditions\.ALL\.horizons\.\w+\.mean_reversal_strength$"],
-    "test_weekday_pattern": [r"^verdict$", r"^periods\.\w+\.(p_outcome_given_condition|p_outcome_unconditional|"
+    # in-sample and out-of-sample are two results: as one field, the out-of-sample count and rate were crowded
+    # out by the in-sample regime breakdown ('does it persist?' could not be answered)
+    "test_weekday_pattern": [r"^verdict$", r"^periods\.in_sample\.(p_outcome_given_condition|p_outcome_unconditional|"
+                             r"binomial_p_value|n_condition|cond_mean_hold_return|cond_median_hold_return|"
+                             r"uncond_mean_hold_return|uncond_median_hold_return)$",
+                             r"^periods\.out_of_sample\.(p_outcome_given_condition|p_outcome_unconditional|"
                              r"binomial_p_value|n_condition|cond_mean_hold_return|cond_median_hold_return|"
                              r"uncond_mean_hold_return|uncond_median_hold_return)$", r"net_mean_after_costs\.base$",
                              r"^significance_level_used$",
@@ -621,9 +626,11 @@ RESULT_FIELDS = {
                                      r"^quarters\[.*\]\.technical_state$"],
     "get_fundamental_metrics": [r"^company_type$", r"^quarters\["],
     "calculate_indicators": [r"^states\.", r"^price_vs\.", r"^values\.(rsi|close|kama|supertrend|bb_lower|bb_upper)$"],
-    "get_macro_context": [r"change_pct$", r"latest_yoy_inflation$", r"policy_rate\.at_period_end$",
-                          r"fed_target_range\.at_period_end", r"real_policy_rate",
-                          r"fx_stock_relationship\.(same_period|next_period)\.(correlation|p_value)$"],
+    # the same-week and the next-week FX relationship are two results (observed for sample question 5: the
+    # same-week correlation -0.49, p=0.0002, was hidden and only the next-week 0.18, p=0.20, shown)
+    "get_macro_context": [r"change_pct$", r"fx_stock_relationship\.same_period\.(correlation|p_value)$",
+                          r"fx_stock_relationship\.next_period\.(correlation|p_value)$", r"latest_yoy_inflation$",
+                          r"policy_rate\.at_period_end$", r"fed_target_range\.at_period_end", r"real_policy_rate"],
     "find_support_resistance": [r"^levels\[[^\]]+\]\.(type|touch_count|strength|distance_pct)$", r"^last_close$"],
     "get_news_events": [r"^n_events$", r"^counts_by_category\.", r"^events\[.*\]\.(category|summary|title)$"],
     "get_stock_history": [r"^period_return$", r"^last_close$", r"^(first|last)_date$"],
