@@ -48,3 +48,34 @@ def test_the_explanation_is_written_in_the_script_of_the_question():
     assert E.check_script("Son 20 günde HEKTS sektörünün gerisinde kaldı (E1); değişim −3,2 puan.", q) == []
     assert E.check_script("THYAO lagged its sector over 20 days (E1).", "Is THYAO lagging?") == []
     assert E.check_script("Δ küçük; THYAO geride (E1).", q) == []                 # one foreign symbol is tolerated
+
+
+def test_each_number_comes_from_the_evidence_cited_in_its_sentence():
+    """Observed: 'Bu dokunuşların 4'ünde fiyat yükseldi (E10)' with E10 = 7 (the number of complete events)."""
+    ev = {"E9": {"value": 4, "path": "conditions.ALL.success_5d", "args": {}},
+          "E10": {"value": 7, "path": "conditions.ALL.n_complete", "args": {}},
+          "E8": {"value": 0.5714, "path": "conditions.ALL.success_rate_5d", "args": {}}}
+    q = "ASELS'te kaç kez dokunuldu ve kaçında fiyat yükseldi?"
+
+    def sup(t):
+        return E.number_supported(t, [4, 7, 0.5714])
+    assert E.check_citations("7 olayın 4'ünde fiyat yükseldi (E10, E9).", ev, q, sup) == []
+    assert E.check_citations("Başarı oranı %57,14 (E8).", ev, q, sup) == []
+    bad = E.check_citations("Bu dokunuşların 4'ünde fiyat yükseldi (E10).", ev, q, sup)
+    assert bad and bad[0].startswith("CITATION_MISMATCH: 4")
+    assert E.check_citations("Başarı oranı %57,14.", ev, q, sup)[0].startswith("CITATION_MISMATCH")
+    # a number the question itself gives may be repeated without a citation
+    assert E.check_citations("Soru 5 günlük yükselişi soruyor.", ev, "5 gün içinde yükseldi mi?", sup) == []
+
+
+def test_numbers_of_a_shown_warning_may_be_quoted():
+    """Observed: 'fewer than 10 trades in folds starting 2025-08-12', quoted from a warning the model was shown
+    under its call, was refused as an unsupported number."""
+    ev = {"E1": {"value": -0.07, "path": "scenarios.base.cumulative_return", "args": {}}}
+    notes = {"E1": ["walk_forward: fewer than 10 trades in folds starting ['2025-08-12']"]}
+
+    def sup(t):
+        return E.number_supported(t, [-0.07, 10])
+    ok = "Getiri %-7 oldu (E1); dilimlerde 10'dan az işlem var (E1)."
+    assert E.check_citations(ok, ev, "q", sup, notes) == []
+    assert E.check_citations(ok, ev, "q", sup, {}) != []

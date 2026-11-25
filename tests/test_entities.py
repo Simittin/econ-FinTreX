@@ -39,7 +39,8 @@ def test_a_named_stock_is_always_analysed_and_keeps_its_own_peer_group(tmp_path)
     q = "2025 yılında dolar/TL ne kadar değişti ve EREGL'in haftalık getirileri kurdaki değişimle ilişkili mi?"
     s = AnalysisSession(q, db_path=tmp_path / "e.db")
     s.step("advance")
-    r = s.step("select_universe", {"sector": "Bankacılık", "end": "2025-12-31"})
+    r = s.step("select_universe", {"sector": "Bankacılık", "date_role": "DURING", "question_dates": [
+        {"quote": "2025", "first_day": "2025-01-01", "last_day": "2025-12-31"}]})
     assert r["ok"] and s.universe["tickers"] == ["EREGL"]
     uni = load_universe().set_index("ticker")["sector_group"]
     assert s.universe["sector_group"] == uni["EREGL"] and "EREGL" in s.universe["peers"]
@@ -77,7 +78,11 @@ def test_the_analysis_date_comes_from_the_question(tmp_path):
          "01.01.2026 – 10.09.2026 döneminde de devam ediyor mu?")
     s = AnalysisSession(q, db_path=tmp_path / "d.db")
     s.step("advance")
-    s.step("select_universe", {"tickers": ["THYAO"], "end": "2025-12-31"})
+    s.step("select_universe", {"tickers": ["THYAO"], "date_role": "DURING", "question_dates": [
+        {"quote": "01.01.2024", "first_day": "2024-01-01", "last_day": "2024-01-01"},
+        {"quote": "31.12.2025", "first_day": "2025-12-31", "last_day": "2025-12-31"},
+        {"quote": "01.01.2026", "first_day": "2026-01-01", "last_day": "2026-01-01"},
+        {"quote": "10.09.2026", "first_day": "2026-09-10", "last_day": "2026-09-10"}]})
     assert s.analysis_date == "2026-09-10"
     s.state = "RUN_PATTERN_AND_REVERSAL_ANALYSIS"
     r = s.call_tool("test_weekday_pattern", {"ticker": "THYAO", "pattern": "MON-,TUE-,WED- => THU+,FRI+",
@@ -88,7 +93,8 @@ def test_the_analysis_date_comes_from_the_question(tmp_path):
     a = AnalysisSession("Bankacılık sektöründe 31.03.2025 itibarıyla geride kalan banka var mıydı?",
                         db_path=tmp_path / "a.db")
     a.step("advance")
-    r = a.step("select_universe", {"sector": "Bankacılık"})
+    r = a.step("select_universe", {"sector": "Bankacılık", "date_role": "AS_OF", "question_dates": [
+        {"quote": "31.03.2025", "first_day": "2025-03-31", "last_day": "2025-03-31"}]})
     assert a.analysis_date == "2025-03-31" and a.period["end"] == "2025-03-31" and "2025-03-31" in r["detail"]
 
 

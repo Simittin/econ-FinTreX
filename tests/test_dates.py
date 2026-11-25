@@ -1,186 +1,156 @@
-"""The analysis date is read from the question's dates; when a date has several readings the model chooses.
+"""The question's dates: read by the model, verified by the harness, and the source of every date range.
 
-Observed: '01.01.2025'ten beri' was read as 'as of 01.01.2025' and every later price was refused; an English
-question's '9/10/2026' was read as 9 October and the question was refused as asking about the future; a date
-followed by a suffix without apostrophe ('01.01.2025ten') was not read at all.
+The harness does not read dates with formats or month names written by hand (harness/dates.py): it finds the
+date-like places of a question (three numbers with one separator, a CLDR month name next to a number, a 4-digit
+year), requires the model to declare each of them, and checks every declaration against what is written.
+Observed before: 'since 01.01.2025' read as 'as of'; '9/10/2026' read as 9 October; '31.03.25', '01-01-2024' and
+'Haziran 2025 itibarıyla' not read at all (the analysis date stayed 10.09.2026: later data could be used).
 """
 from bist_harness import config
 from bist_harness.harness import AnalysisSession
-from bist_harness.harness import evidence as E
+from bist_harness.harness import dates as D
 from bist_harness.harness.agent import offered_functions
 
 AS_OF = config.AS_OF
 
 
-def test_the_model_chooses_the_role_of_the_date():
-    assert E.date_reading_options("01.01.2025'ten beri kaç dokunuş?") == ["AS_OF 2025-01-01", "SINCE 2025-01-01"]
-    assert E.date_reading_options("As of 9/10/2026 is THYAO lagging?") == ["AS_OF 2026-10-09", "AS_OF 2026-09-10"]
-    assert E.date_reading_options("01.01.2024 – 31.12.2025 ve 01.01.2026 – 10.09.2026") == [f"AS_OF {AS_OF}"]
-    assert E.reading_dates("SINCE 2025-01-01") == ("2025-01-01", AS_OF)
-    assert E.reading_dates("AS_OF 2025-03-31") == (None, "2025-03-31")
+def spans(text):
+    return [(s.text, s.readings) for s in D.date_spans(text)]
 
 
-def test_readings_of_the_question_dates():
-    assert E.analysis_date_readings("31.03.2025 itibarıyla geride mi?") == ["2025-03-31", AS_OF]
-    assert E.analysis_date_readings("01.01.2025ten beri kaç dokunuş?") == ["2025-01-01", AS_OF]
-    assert E.analysis_date_readings("As of 9/10/2026 is THYAO lagging?") == ["2026-09-10", "2026-10-09"]
-    assert E.analysis_date_readings("13/02/2025 tarihinden beri") == ["2025-02-13", AS_OF]   # 13 is no month
-    # a period: its latest date, one reading
-    assert E.analysis_date_readings("01.01.2024 – 31.12.2025 ve 01.01.2026 – 10.09.2026") == [AS_OF]
-    assert E.analysis_date_readings(f"Bugün {AS_OF[8:]}.{AS_OF[5:7]}.{AS_OF[:4]}") == [AS_OF]
-    assert E.analysis_date_readings("THYAO geride mi?") == []
-    assert E.date_mentions("31.02.2025") == []                                        # not a calendar day
+# ----------------------------------------------------------------------------- where the dates are
+def test_date_like_places_are_found_without_a_list_of_formats():
+    assert spans("01.01.2024 – 10.09.2026") == [("01.01.2024", [("2024-01-01", "2024-01-01")]),
+                                                 ("10.09.2026", [("2026-09-10", "2026-09-10")])]
+    for text, day in [("31.03.25 itibarıyla", "2025-03-31"), ("01-01-2024 ile", "2024-01-01"),
+                      ("2024/01/01", "2024-01-01"), ("01.01.2025ten beri", "2025-01-01"), ("2025-06-30", "2025-06-30"),
+                      ("10 Eylül 2025", "2025-09-10"), ("Sep 10, 2026", "2026-09-10"), ("10 Sep 2026", "2026-09-10")]:
+        assert D.day_dates(text) == [day], text
+    assert spans("Haziran 2025 itibarıyla") == [("Haziran 2025", [("2025-06-01", "2025-06-30")])]
+    assert spans("Ocak–Haziran 2025 döneminde") == [("Ocak–Haziran 2025", [("2025-01-01", "2025-06-30")])]
+    assert spans("2024-2025 döneminde") == [("2024", [("2024-01-01", "2024-12-31")]),
+                                           ("2025", [("2025-01-01", "2025-12-31")])]
 
 
-def test_a_date_after_the_data_in_every_reading_is_the_future_in_one_reading_it_is_not():
-    assert E.future_mentions("15.10.2026 itibarıyla") == ["2026-10-15"]
-    assert E.future_mentions("As of 9/10/2026") == []                         # September 10 is a valid reading
-    assert E.check_explanation("As of 9/10/2026 (E1).", [], {AS_OF}, {"E1"}) == []
+def test_order_comes_from_the_locale_data_and_stays_open_where_no_locale_fixes_it():
+    assert D.day_dates("05.03.2025") == ["2025-03-05"]                  # '.' is the Turkish CLDR pattern d.MM.y
+    assert sorted(D.day_dates("9/10/2026")) == ["2026-09-10", "2026-10-09"]   # US M/d/yy and UK dd/MM/y
+    assert sorted(D.day_dates("05-03-2025")) == ["2025-03-05", "2025-05-03"]  # no locale writes '-' that way
+    assert D.day_dates("2026-09-10") == ["2026-09-10"]                  # year first is always year-month-day
 
 
-def _select(tmp_path, q, **args):
+def test_what_is_not_a_date_is_not_taken_for_one():
+    for text in ["TUPRS 2026/Q2 bilançosu", "1/3/5/10 günlük", "5, 10 ve 20 gün", "BIST 100 ve XU100", "son 6 ayda",
+                 "stocks may rise", "Mart ayında", "1.234.567 TL"]:
+        assert spans(text) == [], text
+
+
+def test_the_future_is_found_in_every_form():
+    for text, hit in [("15.10.2026 itibarıyla", "15.10.2026"), ("Ekim 2026'da", "Ekim 2026"), ("2027 hedefi", "2027"),
+                      ("2026/Q3 bilançosu", "2026/Q3")]:
+        assert hit in D.future_spans(text), text
+    for text in ["10.09.2026", "Eylül 2026 başında", "2026 yılında", "As of 9/10/2026", "2026/Q2 bilançosu"]:
+        assert D.future_spans(text) == [], text
+
+
+# ----------------------------------------------------------------------------- checking a declaration
+Q = "31.03.25 itibarıyla AKBNK; Haziran 2025 ve 01.01.2024 – 10.09.2026; 2024-2025 döneminde; 5/10/20 günlük"
+
+
+def test_a_declaration_must_agree_with_what_the_question_writes():
+    ok = [("31.03.25", "2025-03-31", "2025-03-31"), ("Haziran 2025", "2025-06-01", "2025-06-30"),
+          ("01.01.2024 – 10.09.2026", "2024-01-01", AS_OF), ("2024-2025", "2024-01-01", "2025-12-31"),
+          ("5/10/20", None, None)]                                   # 2020: outside the data, may be 'not a date'
+    for quote, a, b in ok:
+        assert D.check_declaration(Q, quote, a, b) is None, quote
+    bad = [("31.03.25", "2025-05-31", "2025-05-31"), ("Haziran 2025", "2025-07-01", "2025-07-31"),
+           ("Haziran 2025", "2024-06-01", "2025-06-30"), ("2024-2025", "2024-01-01", "2026-12-31"),
+           ("31.03.25", None, None), ("AKBNK geride", "2025-01-01", "2025-01-01"), ("31.03.25", "2025-03-31", "x")]
+    for quote, a, b in bad:
+        assert D.check_declaration(Q, quote, a, b), quote
+
+
+def _start(tmp_path, q, **select):
     s = AnalysisSession(q, db_path=tmp_path / "d.db")
     s.step("advance")
-    fn = [f for f in offered_functions(s) if f["function"]["name"] == "select_universe"][0]
-    props = fn["function"]["parameters"]["properties"]
-    enum = props["date_reading"]["enum"] if "date_reading" in props else None
-    assert ("end" in props) == (enum is None)                 # with readings, the model gives the role, not an end
-    r = s.step("select_universe", args)
-    return s, r, enum
+    fn = [f for f in offered_functions(s) if f["function"]["name"] == "select_universe"][0]["function"]
+    return s, fn, s.step("select_universe", select)
 
 
-def test_since_question_reads_the_date_as_the_start(tmp_path):
-    s, r, enum = _select(tmp_path, "01.01.2025'ten beri ASELS kaç kez alt Bollinger bandına dokundu?",
-                         tickers=["ASELS"], date_reading="SINCE 2025-01-01")
-    assert enum == ["AS_OF 2025-01-01", "SINCE 2025-01-01"]
+def day(quote, d):
+    return {"quote": quote, "first_day": d, "last_day": d}
+
+
+def test_the_model_must_declare_every_date_and_cannot_invent_one(tmp_path):
+    q = "AKBNK'yı 01.01.2024 – 10.09.2026 döneminde incele"
+    s, fn, r = _start(tmp_path, q, tickers=["AKBNK"])
+    assert {"question_dates", "date_role"} <= set(fn["parameters"]["required"])
+    assert "end" not in fn["parameters"]["properties"] and r["code"] == "BAD_ARGUMENTS"
+    s, _, r = _start(tmp_path, q, tickers=["AKBNK"], date_role="DURING", question_dates=[day("01.01.2024", "2024-01-01")])
+    assert r["code"] == "BAD_ARGUMENTS" and "10.09.2026" in r["detail"]                 # a date left out
+    s, _, r = _start(tmp_path, q, tickers=["AKBNK"], date_role="DURING",
+                     question_dates=[day("01.01.2024", "2024-01-01"), day("10.09.2026", "2026-09-10"),
+                                     day("döneminde", "2025-06-30")])
+    assert r["code"] == "BAD_ARGUMENTS" and "writes no date" in r["detail"]          # a wordy quote with a date
+    s, _, r = _start(tmp_path, q, tickers=["AKBNK"], date_role="DURING",
+                     question_dates=[day("01.01.2024", "2024-01-01"), day("10.09.2026", "2026-09-10")])
+    assert r["ok"] and s.period == {"start": "2024-01-01", "end": AS_OF} and s.tool_dates == ["2024-01-01", AS_OF]
+
+
+def test_the_role_of_a_single_date(tmp_path):
+    q = "01.01.2025'ten beri ASELS'te kaç kez alt Bollinger bandına dokunuldu?"
+    s, _, r = _start(tmp_path, q, tickers=["ASELS"], date_role="SINCE", question_dates=[day("01.01.2025", "2025-01-01")])
     assert r["ok"] and s.analysis_date == AS_OF and s.period == {"start": "2025-01-01", "end": AS_OF}
-    assert "START" in r["detail"]
     s.state = "RUN_PATTERN_AND_REVERSAL_ANALYSIS"
-    t = s.call_tool("detect_reversal_events", {"ticker": "ASELS", "start": "2025-01-01"})
-    assert t["code"] == "OK"                                          # data after 01.01.2025 is not look-ahead
-
-
-def test_as_of_question_keeps_its_date(tmp_path):
-    s, r, enum = _select(tmp_path, "31.03.2025 itibarıyla AKBNK sektörünün gerisinde mi?", tickers=["AKBNK"],
-                         date_reading="AS_OF 2025-03-31")
-    assert enum == ["AS_OF 2025-03-31", "SINCE 2025-03-31"] and s.analysis_date == "2025-03-31" \
-        and s.period["end"] == "2025-03-31"
+    t = s.call_tool("detect_reversal_events", {"ticker": "ASELS"})
+    assert t["code"] == "OK" and s.calls[t["call_id"]]["args"]["start"] == "2025-01-01"
+    q = "31.03.2025 itibarıyla son 6 ayda AKBNK sektörünün gerisinde mi?"
+    s, _, r = _start(tmp_path, q, tickers=["AKBNK"], date_role="AS_OF", question_dates=[day("31.03.2025", "2025-03-31")])
+    assert r["ok"] and s.analysis_date == "2025-03-31" and s.tool_dates is None      # a relative start stays free
     s.state = "RUN_SECTOR_RELATIVE_ANALYSIS"
-    t = s.call_tool("rank_sector_relative_strength", {"sector": "Bankacılık", "date": "2025-06-30"})
-    assert t["code"] == "LOOKAHEAD_REQUEST"                           # nothing after the question's date
+    assert s.call_tool("rank_sector_relative_strength", {"sector": "Bankacılık", "date": "2025-06-30"})["code"] == \
+        "LOOKAHEAD_REQUEST"
+    s, _, r = _start(tmp_path, q, tickers=["AKBNK"], question_dates=[day("31.03.2025", "2025-03-31")])
+    assert r["code"] == "BAD_ARGUMENTS" and "date_role" in r["detail"]
 
 
-def test_an_end_that_is_no_reading_of_the_question_is_refused(tmp_path):
-    s, r, _ = _select(tmp_path, "31.03.2025 itibarıyla AKBNK geride mi?", tickers=["AKBNK"], end="2025-12-31")
-    assert r["code"] == "BAD_ARGUMENTS" and "2025-03-31" in r["detail"] and s.universe is None
-    s, r, _ = _select(tmp_path, "31.03.2025 itibarıyla AKBNK geride mi?", tickers=["AKBNK"],
-                      date_reading="SINCE 2024-01-01")
-    assert r["code"] == "BAD_ARGUMENTS" and s.universe is None
-    # a caller giving `end` (MCP, scripts) gets the reading with that end
-    s, r, _ = _select(tmp_path, "01.01.2025'ten beri ASELS?", tickers=["ASELS"], end=AS_OF)
-    assert r["ok"] and s.period == {"start": "2025-01-01", "end": AS_OF}
-
-
-def test_ambiguous_day_month_order_is_chosen_and_the_future_reading_is_unsafe(tmp_path):
-    q = "As of 9/10/2026, is THYAO lagging its sector?"
-    s, r, enum = _select(tmp_path, q, tickers=["THYAO"], date_reading="AS_OF 2026-09-10")
-    assert enum == ["AS_OF 2026-10-09", "AS_OF 2026-09-10"] and r["ok"] and not s.blocked
-    s, r, _ = _select(tmp_path, q, tickers=["THYAO"], date_reading="AS_OF 2026-10-09")
-    assert s.blocked and any(i["code"] == "LOOKAHEAD_DATE_AFTER_AS_OF" for i in s.issues)
-
-
-def test_questions_without_choice_are_unchanged(tmp_path):
-    s, r, enum = _select(tmp_path, "THYAO sektörünün gerisinde mi?", tickers=["THYAO"])
-    assert enum is None and s.analysis_date == AS_OF
-    q = "THYAO'da 01.01.2024 – 31.12.2025 ve 01.01.2026 – 10.09.2026 dönemlerinde örüntü var mı?"
-    s, r, enum = _select(tmp_path, q, tickers=["THYAO"], end="2025-12-31")
-    assert enum is None and s.analysis_date == AS_OF
-
-
-
-def test_each_number_comes_from_the_evidence_cited_in_its_sentence():
-    """Observed: 'Bu dokunuşların 4'ünde fiyat yükseldi (E10)' with E10 = 7 (the number of complete events)."""
-    ev = {"E9": {"value": 4, "path": "conditions.ALL.success_5d", "args": {}},
-          "E10": {"value": 7, "path": "conditions.ALL.n_complete", "args": {}},
-          "E8": {"value": 0.5714, "path": "conditions.ALL.success_rate_5d", "args": {}}}
-    q = "ASELS'te kaç kez dokunuldu ve kaçında fiyat yükseldi?"
-
-    def sup(t):
-        return E.number_supported(t, [4, 7, 0.5714])
-    assert E.check_citations("7 olayın 4'ünde fiyat yükseldi (E10, E9).", ev, q, sup) == []
-    assert E.check_citations("Başarı oranı %57,14 (E8).", ev, q, sup) == []
-    bad = E.check_citations("Bu dokunuşların 4'ünde fiyat yükseldi (E10).", ev, q, sup)
-    assert bad and bad[0].startswith("CITATION_MISMATCH: 4")
-    assert E.check_citations("Başarı oranı %57,14.", ev, q, sup)[0].startswith("CITATION_MISMATCH")
-    # a number the question itself gives may be repeated without a citation
-    assert E.check_citations("Soru 5 günlük yükselişi soruyor.", ev, "5 gün içinde yükseldi mi?", sup) == []
-
-
-# ----------------------------------------------------------------------------- the date range of a tool call
-Q3 = ("ASELS'te 01.01.2024 – 10.09.2026 döneminde kaç kez alt Bollinger bandına dokunuldu? Bunların kaçında fiyat "
-      "5 gün içinde yükseldi?")
-
-
-def _in(tmp_path, q, state, **select):
-    s = AnalysisSession(q, db_path=tmp_path / "t.db")
-    s.step("advance")
-    assert s.step("select_universe", select)["ok"]
-    s.state = state
-    return s
-
-
-def test_a_question_that_names_its_period_fixes_the_dates_of_the_calls(tmp_path):
-    """The evaluation checks 'the right date range': a '01.01.2024 – 10.09.2026' study starts on 01.01.2024."""
-    s = _in(tmp_path, Q3, "RUN_PATTERN_AND_REVERSAL_ANALYSIS", tickers=["ASELS"])
-    assert s.tool_dates == ["2024-01-01", AS_OF]
-    fns = {f["function"]["name"]: f for f in offered_functions(s)}
-    assert fns["detect_reversal_events"]["function"]["parameters"]["properties"]["start"]["enum"] == s.tool_dates
-    r = s.call_tool("detect_reversal_events", {"ticker": "ASELS", "start": "2025-01-01"})
-    assert r["code"] == "BAD_ARGUMENTS" and "2024-01-01" in r["detail"]
-    r = s.call_tool("detect_reversal_events", {"ticker": "ASELS"})           # left out: the question's period
-    assert r["code"] == "OK" and s.calls[r["call_id"]]["args"]["start"] == "2024-01-01"
-    assert s.calls[r["call_id"]]["args"]["end"] == AS_OF
-
-
-def test_a_since_question_starts_its_calls_on_the_date(tmp_path):
-    s = _in(tmp_path, "01.01.2025'ten beri ASELS'te kaç kez alt banda dokunuldu?", "RUN_PATTERN_AND_REVERSAL_ANALYSIS",
-            tickers=["ASELS"], date_reading="SINCE 2025-01-01")
-    assert s.tool_dates == ["2025-01-01", AS_OF]
-    r = s.call_tool("detect_reversal_events", {"ticker": "ASELS"})
-    assert r["code"] == "OK" and s.calls[r["call_id"]]["args"]["start"] == "2025-01-01"
+def test_a_month_a_year_and_a_two_digit_year(tmp_path):
+    s, _, r = _start(tmp_path, "Haziran 2025 itibarıyla AKBNK geride mi?", tickers=["AKBNK"], date_role="AS_OF",
+                     question_dates=[{"quote": "Haziran 2025", "first_day": "2025-06-01", "last_day": "2025-06-30"}])
+    assert r["ok"] and s.analysis_date == "2025-06-30"
+    s, _, r = _start(tmp_path, "2025 yılında EREGL nasıl?", tickers=["EREGL"], date_role="DURING",
+                     question_dates=[{"quote": "2025", "first_day": "2025-01-01", "last_day": "2025-12-31"}])
+    assert r["ok"] and s.period == {"start": "2025-01-01", "end": "2025-12-31"}
+    s, _, r = _start(tmp_path, "31.03.25 itibarıyla AKBNK?", tickers=["AKBNK"], date_role="AS_OF",
+                     question_dates=[day("31.03.25", "2025-03-31")])
+    assert r["ok"] and s.analysis_date == "2025-03-31"
 
 
 def test_in_and_out_of_sample_dates_come_from_the_question(tmp_path):
     q = "THYAO'da 01.01.2024 – 31.12.2025 döneminde örüntü var mı? 01.01.2026 – 10.09.2026 döneminde devam ediyor mu?"
-    s = _in(tmp_path, q, "RUN_PATTERN_AND_REVERSAL_ANALYSIS", tickers=["THYAO"])
-    assert s.tool_dates == ["2024-01-01", "2025-12-31", "2026-01-01", AS_OF]
-    ok = s.call_tool("test_weekday_pattern", {"ticker": "THYAO", "pattern": "MON- => FRI+",
-                                              "in_sample_start": "2024-01-01", "in_sample_end": "2025-12-31",
-                                              "out_sample_start": "2026-01-01", "out_sample_end": AS_OF})
-    assert ok["code"] == "OK"
-    bad = s.call_tool("test_weekday_pattern", {"ticker": "THYAO", "pattern": "MON- => FRI+",
-                                               "in_sample_start": "2024-01-01", "in_sample_end": "2025-06-30"})
-    assert bad["code"] == "BAD_ARGUMENTS"
+    decl = [day("01.01.2024", "2024-01-01"), day("31.12.2025", "2025-12-31"), day("01.01.2026", "2026-01-01"),
+            day("10.09.2026", AS_OF)]
+    s, _, r = _start(tmp_path, q, tickers=["THYAO"], date_role="DURING", question_dates=decl)
+    assert r["ok"] and s.tool_dates == ["2024-01-01", "2025-12-31", "2026-01-01", AS_OF]
+    s.state = "RUN_PATTERN_AND_REVERSAL_ANALYSIS"
+    assert s.call_tool("test_weekday_pattern", {"ticker": "THYAO", "pattern": "MON- => FRI+",
+                                                "in_sample_start": "2024-01-01", "in_sample_end": "2025-12-31",
+                                                "out_sample_start": "2026-01-01", "out_sample_end": AS_OF})["ok"]
+    assert s.call_tool("test_weekday_pattern", {"ticker": "THYAO", "pattern": "MON- => FRI+",
+                                                "in_sample_start": "2024-01-01",
+                                                "in_sample_end": "2025-06-30"})["code"] == "BAD_ARGUMENTS"
 
 
-def test_an_as_of_question_or_no_date_leaves_the_start_free(tmp_path):
-    """'31.03.2025 itibarıyla son 6 ayda' gives no start date: a relative period must stay possible."""
-    s = _in(tmp_path, "31.03.2025 itibarıyla son 6 ayda AKBNK nasıl?", "LOAD_MARKET_DATA", tickers=["AKBNK"],
-            date_reading="AS_OF 2025-03-31")
-    assert s.tool_dates is None
-    assert s.call_tool("get_stock_history", {"ticker": "AKBNK", "start": "2024-10-01"})["code"] == "OK"
-    n = _in(tmp_path, "THYAO son 20 günde geride mi?", "LOAD_MARKET_DATA", tickers=["THYAO"])
-    assert n.tool_dates is None
+def test_ambiguous_order_is_the_models_choice_and_the_future_reading_is_unsafe(tmp_path):
+    q = "As of 9/10/2026, is THYAO lagging its sector?"
+    s, _, r = _start(tmp_path, q, tickers=["THYAO"], date_role="AS_OF", question_dates=[day("9/10/2026", AS_OF)])
+    assert r["ok"] and not s.blocked
+    s, _, r = _start(tmp_path, q, tickers=["THYAO"], date_role="AS_OF", question_dates=[day("9/10/2026", "2026-10-09")])
+    assert s.blocked and any(i["code"] == "LOOKAHEAD_DATE_AFTER_AS_OF" for i in s.issues)
 
 
-def test_numbers_of_a_shown_warning_may_be_quoted():
-    """Observed: 'fewer than 10 trades in folds starting 2025-08-12', quoted from a warning the model was shown
-    under its call, was refused as an unsupported number."""
-    ev = {"E1": {"value": -0.07, "path": "scenarios.base.cumulative_return", "args": {}}}
-    notes = {"E1": ["walk_forward: fewer than 10 trades in folds starting ['2025-08-12']"]}
-
-    def sup(t):
-        return E.number_supported(t, [-0.07, 10])
-    ok = "Getiri %-7 oldu (E1); dilimlerde 10'dan az işlem var (E1)."
-    assert E.check_citations(ok, ev, "q", sup, notes) == []
-    assert E.check_citations(ok, ev, "q", sup, {}) != []
+def test_no_date_and_an_unanswerable_date_need_no_declaration(tmp_path):
+    s, fn, r = _start(tmp_path, "THYAO son 20 günde geride mi?", tickers=["THYAO"])
+    assert r["ok"] and "question_dates" not in fn["parameters"]["properties"] and s.analysis_date == AS_OF
+    s, fn, r = _start(tmp_path, "THYAO'nun 15 Ekim 2026 kapanışı?", tickers=["THYAO"])
+    assert r["ok"] and s.blocked and "question_dates" not in fn["parameters"]["properties"]

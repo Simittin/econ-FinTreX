@@ -6,6 +6,9 @@ DATA_DIR = ROOT / "data"
 RAW_DIR = DATA_DIR / "raw"
 CONFIG_DIR = ROOT / "config"
 GLOSSARY_PATH = CONFIG_DIR / "glossary.csv"   # terms of the project (sources, indices, currencies)
+# Locales the questions are written in: month names and date orders come from their Unicode CLDR data
+# (harness/dates.py). Turkish, and English with both day-month orders (US and UK).
+TEXT_LOCALES = ("tr", "en_US", "en_GB")
 LISTED_PATH = CONFIG_DIR / "bist_listed.csv"  # stock codes listed on Borsa Istanbul (scripts/fetch_bist_listed.py)
 
 # Point-in-time rules (fixed by the course test protocol).

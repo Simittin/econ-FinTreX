@@ -38,7 +38,9 @@ def main(argv=None) -> int:
         return r
 
     step("advance")
-    step("select_universe", {"sector": "Perakende", "end": "2026-09-10"})
+    # the model reads the question's date; the harness checks the declaration against the question
+    step("select_universe", {"sector": "Perakende", "date_role": "AS_OF", "question_dates": [
+        {"quote": "10.09.2026", "first_day": "2026-09-10", "last_day": "2026-09-10"}]})
     step("advance")
     step("get_index_history", {"index": "XU100", "start": "2026-08-01", "end": "2026-09-10"})
     step("advance")

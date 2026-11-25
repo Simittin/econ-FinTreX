@@ -16,7 +16,8 @@ from bist_harness.harness import AnalysisSession
 from bist_harness.harness.agent import ACTION_DOCS, offered_functions
 
 # filled from the session (agent.py); date_reading: the readings of the question's date (evidence.date_reading_options)
-HARNESS_ENUMS = {"to", "action", "states", "call_id", "path", "date_reading"}
+HARNESS_ENUMS = {"to", "action", "states", "call_id", "path", "date_role"}
+QUESTION_DATES = {"question_dates"}           # declared by the model, verified by the harness (harness/dates.py)
 FREE_TEXT = {"explanation", "reason"}                                 # length-limited (HarnessConfig.text_limits)
 TICKERS = ["AKBNK", "EREGL"]                                          # a bank and an industrial company
 
@@ -38,7 +39,7 @@ def test_every_parameter_is_classified():
     unclassified = {p: sorted(fns) for p, fns in _params().items()
                     if p not in closed | set(tools.OPEN_PARAMS) | set(tools.PARAM_GRAMMARS)
                     | set(tools.HIDDEN_FROM_MODEL) | HARNESS_ENUMS
-                    | FREE_TEXT | {"spec"}}
+                    | FREE_TEXT | QUESTION_DATES | {"spec"}}
     assert not unclassified, f"classify these parameters (param_choices or OPEN_PARAMS): {unclassified}"
 
 

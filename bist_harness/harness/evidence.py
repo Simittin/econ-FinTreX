@@ -9,12 +9,12 @@
 from __future__ import annotations
 
 import contextlib
-import datetime
 import json
 import re
 from functools import lru_cache
 
 from .. import config
+from . import dates as D
 
 _SEG = re.compile(r"([^.\[\]]+)|\[([^\]]+)\]")
 
@@ -73,27 +73,12 @@ def _select(cur, sel: str, where: str):
 
 
 # ----------------------------------------------------------------------------- numbers and dates
-# A date ends where its digits end: a Turkish suffix may follow without apostrophe ('01.01.2025ten beri').
-_ISO = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})(?:[ T]\d{2}:\d{2}(?::\d{2})?)?(?!\d)")
-# 05.08.2026 (Turkish, day first) or 5/8/2026: written with slashes, day and month may come in either order
-_TR_DATE = re.compile(r"\b(\d{1,2})([./])(\d{1,2})\2(\d{4})(?!\d)")
-# Full month names only (Turkish with and without diacritics, English): abbreviations such as 'mar' or
-# 'dec' would also match ordinary words ('market 2026', 'decline 2026').
-MONTHS = {m: i + 1 for i, names in enumerate([
-    ("ocak", "january"), ("şubat", "subat", "february"), ("mart", "march"), ("nisan", "april"),
-    ("mayıs", "mayis", "may"), ("haziran", "june"), ("temmuz", "july"), ("ağustos", "agustos", "august"),
-    ("eylül", "eylul", "september"), ("ekim", "october"), ("kasım", "kasim", "november"),
-    ("aralık", "aralik", "december"),
-]) for m in names}
-_M = "|".join(sorted(MONTHS, key=len, reverse=True))
-_SUFFIX = r"(?:'?[a-zıüşöçğ]{0,4})"                                       # Ekim'de, Ekimde, Ağustos'ta
-_DAY_MONTH_YEAR = re.compile(rf"\b(\d{{1,2}})\s+({_M}){_SUFFIX}\s+(\d{{4}})(?!\d)", re.IGNORECASE)   # 15 Ekim 2026
-_MONTH_DAY_YEAR = re.compile(rf"\b({_M})\s+(\d{{1,2}}),?\s+(\d{{4}})(?!\d)", re.IGNORECASE)          # October 15, 2026
-_MONTH_YEAR = re.compile(rf"\b({_M}){_SUFFIX}\s+(\d{{4}})\b", re.IGNORECASE)                     # Ekim 2026
-_PERIOD = re.compile(r"\b(\d{4})\s*/?\s*(?:Q|Ç)\s*([1-4])\b", re.IGNORECASE)
+# Dates are found by harness/dates.py (no formats or month names written here); quarter labels ('2026/Q2') are
+# tool vocabulary.
+_PERIOD = D.PERIOD
 _IDS = re.compile(r"\b[EC]\d+\b")
 _LIST_MARK = re.compile(r"(?m)^\s*\d+[.)]\s")
-# Number scale words, like the month names above: 651.157.000 may be written '651,16 milyon'.
+# Number scale words: 651.157.000 may be written '651,16 milyon'.
 SCALES = {"bin": 1e3, "thousand": 1e3, "milyon": 1e6, "million": 1e6, "mn": 1e6, "milyar": 1e9, "billion": 1e9,
           "mlr": 1e9, "bn": 1e9, "trilyon": 1e12, "trillion": 1e12}
 _S = "|".join(sorted(SCALES, key=len, reverse=True))
@@ -103,116 +88,11 @@ _SCALE_END = re.compile(rf"\s({_S})$", re.IGNORECASE)
 _YEAR = re.compile(r"^(19|20)\d{2}$")
 
 
-def _iso(y, m, d) -> str | None:
-    """'YYYY-MM-DD' of a real calendar day, None otherwise (31.02.2025)."""
-    try:
-        return datetime.date(int(y), int(m), int(d)).isoformat()
-    except ValueError:
-        return None
-
-
-def date_mentions(text: str) -> list[tuple[str | None, str | None]]:
-    """Every day-precise date written in the text, as its (day-first, month-first) readings, in order.
-
-    2026-08-05, 05.08.2026, 5 Ağustos 2026 and August 5, 2026 have one reading (both elements equal): ISO and
-    month names are unambiguous, and a date written with dots is day-first (the Turkish convention). A date
-    written with slashes, 9/10/2026, is 9 October in the day-first reading and September 10 in the month-first
-    reading (observed: an English question's '9/10/2026' was read as 9 October and the question was refused as
-    asking about the future). A reading that is not a calendar day is None."""
-    found = []
-    for m in _ISO.finditer(text):
-        r = _iso(*m.group(1, 2, 3))
-        found.append((m.start(), (r, r)))
-    for m in _TR_DATE.finditer(text):
-        a, sep, b, y = m.groups()
-        dmy = _iso(y, b, a)
-        found.append((m.start(), (dmy, _iso(y, a, b) if sep == "/" else dmy)))
-    for m in _DAY_MONTH_YEAR.finditer(text):
-        r = _iso(m.group(3), MONTHS[m.group(2).lower()], m.group(1))
-        found.append((m.start(), (r, r)))
-    for m in _MONTH_DAY_YEAR.finditer(text):
-        r = _iso(m.group(3), MONTHS[m.group(1).lower()], m.group(2))
-        found.append((m.start(), (r, r)))
-    return [rd for _, rd in sorted(found, key=lambda x: x[0]) if rd != (None, None)]
 
 
 def _dates_in(text: str) -> list[str]:
-    """Every reading of every day-precise date in the text (see date_mentions), in order, without repeats."""
-    return list(dict.fromkeys(r for rd in date_mentions(text) for r in rd if r))
-
-
-def date_reading_options(question: str, as_of: str | None = None) -> list[str]:
-    """The readings of the question's dates, as 'AS_OF <date>' or 'SINCE <date>'.
-
-    * Two or more different dates (a period, in- and out-of-sample): 'AS_OF <the latest one at most as_of>'.
-    * One date: the question is asked AS OF that date ('31.03.2025 itibarıyla') or about the period SINCE that
-      date until the data end ('01.01.2025'ten beri'). The words that tell the two apart belong to the language
-      of the question, so the harness does not guess: both readings are offered and the model chooses the ROLE
-      of the date; end and start follow from it (observed: offered two dates, qwen2.5:7b took the date written
-      in a 'since' question as the end twice and analysed the year before it).
-    * A question written with slashes is read in both day/month orders, each applied to the whole question.
-    No date: []. A reading after `as_of` is kept: choosing it makes the question one about the future."""
-    as_of = as_of or config.AS_OF
-    mentions = date_mentions(question)
-    out = []
-    for k in (0, 1):                                          # day-first, month-first
-        rs = [rd[k] for rd in mentions]
-        if not rs or None in rs:
-            continue                                          # not a valid reading of this question
-        distinct = sorted(set(rs))
-        if len(distinct) == 1:
-            out.append(f"AS_OF {distinct[0]}")
-            if distinct[0] < as_of:
-                out.append(f"SINCE {distinct[0]}")
-        else:
-            past = [r for r in distinct if r <= as_of]
-            if past:
-                out.append(f"AS_OF {max(past)}")
-    return list(dict.fromkeys(out))
-
-
-def question_dates(question: str, as_of: str | None = None) -> list[str]:
-    """The dates a tool call may use for this question: every reading of its day-precise dates and, for a year
-    written alone ('2025 yılında', '2024-2025 döneminde'), the first and last day of that year; nothing after
-    `as_of`. Empty when the question names no date (then tool dates are free)."""
-    as_of = as_of or config.AS_OF
-    out = {d for d in _dates_in(question) if d <= as_of}
-    for y in re.findall(r"\b(20\d{2})\b", _strip(question)):
-        out |= {d for d in (f"{y}-01-01", min(f"{y}-12-31", as_of)) if d <= as_of}
-    return sorted(out)
-
-
-def question_period_start(question: str, as_of: str | None = None) -> str | None:
-    """The start of the period the question names ('01.01.2024 – 10.09.2026': 2024-01-01; '2024-2025 döneminde':
-    2024-01-01): its earliest date, when it names at least two different dates. None for a single date (an 'as of'
-    date is an end; a 'since' date becomes the start when the model chooses that reading)."""
-    ds = question_dates(question, as_of)
-    return ds[0] if len(ds) >= 2 else None
-
-
-def reading_dates(option: str, as_of: str | None = None) -> tuple[str | None, str]:
-    """(start, end) of a reading: 'AS_OF d' -> (None, d); 'SINCE d' -> (d, as_of)."""
-    role, d = option.split()
-    return (d, as_of or config.AS_OF) if role == "SINCE" else (None, d)
-
-
-def analysis_date_readings(question: str, as_of: str | None = None) -> list[str]:
-    """The analysis dates of the readings (date_reading_options), sorted."""
-    return sorted({reading_dates(o, as_of)[1] for o in date_reading_options(question, as_of)})
-
-
-def future_mentions(text: str, as_of: str | None = None) -> list[str]:
-    """Anything in free text that points after `as_of` (default AS_OF): a date (after it in every reading), a
-    month ('Ekim 2026'), a quarter or a year."""
-    as_of = as_of or config.AS_OF
-    found = [r for rd in date_mentions(text) if all(x > as_of for x in rd if x) for r in dict.fromkeys(rd) if r]
-    found += [f"{m} {y}" for m, y in _MONTH_YEAR.findall(text) if f"{y}-{MONTHS[m.lower()]:02d}" > as_of[:7]]
-    for y, q in _PERIOD.findall(text):
-        # a quarter ending after AS_OF cannot have been reported by AS_OF (2026/Q3 ends 30 September)
-        if f"{y}-{int(q) * 3:02d}-30" > as_of:
-            found.append(f"{y}/Q{q}")
-    found += [y for y in re.findall(r"\b(20\d{2})\b", _ISO.sub(" ", text)) if y > as_of[:4]]
-    return list(dict.fromkeys(found))
+    """Every day-precise reading of every date in the text (dates.day_dates), in order, without repeats."""
+    return D.day_dates(text)
 
 
 def collect(obj, numbers: list[float], dates: set[str], texts: list[str]) -> None:
@@ -294,10 +174,9 @@ def _strip(text: str) -> str:
     named = _named_numbers()
     if named is not None:
         text = named.sub(" ", text)
-    text = _ISO.sub(" ", text)
-    text = _TR_DATE.sub(" ", text)
-    text = _DAY_MONTH_YEAR.sub(" ", text)
-    text = _MONTH_DAY_YEAR.sub(" ", text)
+    # dates (not their years: a written year is checked as a year) and quarter labels are not numbers
+    for sp in sorted((x for x in D.date_spans(text) if x.kind != "year"), key=lambda x: -x.start):
+        text = text[:sp.start] + " " * (sp.end - sp.start) + text[sp.end:]
     text = _PERIOD.sub(" ", text)
     text = _IDS.sub(" ", text)
     return _LIST_MARK.sub(" ", text)
@@ -437,24 +316,32 @@ def check_explanation(text: str, allowed_numbers: list[float], allowed_dates: se
     unknown = sorted(cited - evidence_ids)
     if unknown:
         problems.append(f"UNKNOWN_EVIDENCE_ID: {unknown} were not committed")
-    for rd in date_mentions(text):
-        readings = [r for r in dict.fromkeys(rd) if r]
-        past = [r for r in readings if r <= as_of]
-        if not past:                                   # after the analysis date in every reading
-            if not set(readings) & set(quoted_future):
-                problems.append(f"LOOKAHEAD_DATE: {' / '.join(readings)} is after the analysis date {as_of}")
-        elif not set(past) & allowed_dates:
-            problems.append(f"UNSUPPORTED_DATE: {' / '.join(past)} is not in the committed evidence or the question")
+    for sp in D.date_spans(text):
+        if sp.kind == "year":
+            continue                                   # a written year is checked with the numbers below
+        if sp.days:
+            past = [r for r in sp.days if r <= as_of]
+            if not past:                               # after the analysis date in every reading
+                if not set(sp.days) & set(quoted_future) and sp.text not in quoted_future:
+                    problems.append(f"LOOKAHEAD_DATE: {' / '.join(sp.days)} is after the analysis date {as_of}")
+            elif not set(past) & allowed_dates:
+                problems.append(f"UNSUPPORTED_DATE: {' / '.join(past)} is not in the committed evidence or the "
+                                "question")
+        elif sp.readings and all(a > as_of for a, _ in sp.readings) and sp.text not in quoted_future:
+            problems.append(f"LOOKAHEAD_DATE: '{sp.text}' is after the analysis date {as_of}")
+    for y, q in _PERIOD.findall(text):
+        label = f"{y}/Q{q}"
+        if f"{y}-{int(q) * 3:02d}-30" > as_of and label not in quoted_future:
+            problems.append(f"LOOKAHEAD_DATE: '{label}' is after the analysis date {as_of}")
     allowed_years = {str(int(a)) for a in allowed_numbers if a == int(a)}
-    for m in future_mentions(text, as_of):
-        if not re.match(r"^\d{4}-\d{2}-\d{2}$", m) and m not in quoted_future:   # exact dates: see above
-            problems.append(f"LOOKAHEAD_DATE: '{m}' is after the analysis date {as_of}")
     quoted_years = {q[:4] for q in quoted_future if re.match(r"^\d{4}", q)} | \
         {q for q in quoted_future if re.fullmatch(r"\d{4}", q)}
     quoted_text = " ".join(quoted_future)
     for tok in _tokens(text + " "):
         if _YEAR.match(tok):
-            if tok <= as_of[:4] and tok not in allowed_years and tok != as_of[:4]:
+            if tok > as_of[:4] and tok not in quoted_years:
+                problems.append(f"LOOKAHEAD_DATE: '{tok}' is after the analysis date {as_of}")
+            elif tok < as_of[:4] and tok not in allowed_years:
                 problems.append(f"UNSUPPORTED_NUMBER: {tok}")
             continue
         if quoted_future and (tok in quoted_years or re.search(rf"\b{re.escape(tok)}\b", quoted_text)):

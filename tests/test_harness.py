@@ -257,11 +257,12 @@ def test_dates_must_be_iso_and_future_mentions_are_found(db):
     for d in ("10/15/2026", "15 Ekim 2026", "2026-02-30"):
         assert s.step("get_stock_history", {"ticker": "THYAO", "end": d})["code"] == "BAD_ARGUMENTS"
     assert not s.calls
-    for q, hit in (("15 Ekim 2026 itibarıyla?", "2026-10-15"), ("2027 yılında?", "2027"), ("Ekim 2026'da?", "Ekim 2026"),
-                   ("October 3, 2026?", "2026-10-03"), ("2026/Q3 bilançosu?", "2026/Q3")):
-        assert hit in E.future_mentions(q), q
+    from bist_harness.harness.dates import future_spans
+    for q, hit in (("15 Ekim 2026 itibarıyla?", "15 Ekim 2026"), ("2027 yılında?", "2027"), ("Ekim 2026'da?", "Ekim 2026"),
+                   ("October 3, 2026?", "October 3, 2026"), ("2026/Q3 bilançosu?", "2026/Q3")):
+        assert any(hit in f for f in future_spans(q)), q
     for q in ("Eylül 2026 başında?", "5 Eylül 2026?", "2026/Q2 bilançosu?", "10.09.2026", "market 2026"):
-        assert E.future_mentions(q) == [], q
+        assert future_spans(q) == [], q
     nums, dates, texts = [], set(), []
     E.collect(["2026-08-05", 0.05], nums, dates, texts)
     assert E.check_explanation("5 Ağustos 2026 (E1)", nums, dates, {"E1"}) == []
@@ -345,7 +346,8 @@ def test_the_question_date_is_the_look_ahead_limit(db):
     from bist_harness import tools as T
     s = AnalysisSession("AKBNK 30.06.2025 itibarıyla sektörüne göre nasıldı?", db_path=db)
     s.step("advance")
-    s.step("select_universe", {"tickers": ["AKBNK"], "end": "2025-06-30"})
+    s.step("select_universe", {"tickers": ["AKBNK"], "date_role": "AS_OF", "question_dates": [
+        {"quote": "30.06.2025", "first_day": "2025-06-30", "last_day": "2025-06-30"}]})
     assert s.analysis_date == "2025-06-30" and not s.blocked
     s.step("advance")
     r = s.step("get_stock_history", {"ticker": "AKBNK", "end": "2026-09-10"})

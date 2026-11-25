@@ -67,9 +67,10 @@ ACTION_DOCS = {
                "(`reason` required when skipping). Mandatory states cannot be skipped. From BUILD_EVIDENCE.."
                "RUN_BACKTEST you may go back to an analysis state.",
     "select_universe": "Choose the focus `tickers` (list) and/or a `sector`. `end` = the date the question asks about "
-                       f"(YYYY-MM-DD, at most {config.AS_OF}). When the question's date can be read in several ways, "
-                       "`date_reading` lists them: AS_OF <date> if the question asks about the situation on that date, "
-                       "SINCE <date> if it asks about the period from that date on. Leave `start` empty: statistics and backtests need the full history (a "
+                       f"(YYYY-MM-DD, at most {config.AS_OF}). When the question writes dates, declare them instead "
+                       "in `question_dates` (one {quote, first_day, last_day} per date) with `date_role` (AS_OF, "
+                       "SINCE or DURING); the harness checks them and sets the period. Leave `start` empty: "
+                       "statistics and backtests need the full history (a "
                        "'20-day window' is a tool parameter, not the analysis period). A question about stocks needs "
                        f"no sector. Only if the question asks about a SECTOR that is not in the list: "
                        f"sector='{NOT_IN_UNIVERSE}'. Call it once.",
@@ -208,15 +209,21 @@ def offered_functions(s: AnalysisSession) -> list[dict]:
                     sec["enum"] = [*sec["enum"], NOT_IN_UNIVERSE]
             if a == "select_universe" and enforce:
                 props = f["function"]["parameters"]["properties"]
-                if len(s.date_options) > 1:
-                    # the readings of the question's date ('as of' / 'since', day / month order): the model chooses
-                    # the ROLE of the date, the harness derives end and start (a free `end` is not offered)
+                if s.date_spans and not s.blocked:
+                    # the model reads the question's dates and declares them; the harness verifies them and
+                    # derives end and start (a free `start` / `end` is not offered)
                     props.pop("end", None)
-                    props["date_reading"] = {"type": "string", "enum": s.date_options}
+                    props.pop("start", None)
+                    day = {"anyOf": [{"type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}$"}, {"type": "null"}]}
+                    props["question_dates"] = {"type": "array", "minItems": 1, "items": {
+                        "type": "object", "additionalProperties": False, "required": ["quote", "first_day", "last_day"],
+                        "properties": {"quote": {"type": "string", "maxLength": 80}, "first_day": day, "last_day": day}}}
+                    props["date_role"] = {"type": "string", "enum": ["AS_OF", "SINCE", "DURING"]}
                     f["function"]["parameters"]["required"] = sorted(
-                        set(f["function"]["parameters"]["required"]) | {"date_reading"})
+                        set(f["function"]["parameters"]["required"]) | {"question_dates", "date_role"})
                 else:
-                    props.pop("date_reading", None)
+                    props.pop("question_dates", None)
+                    props.pop("date_role", None)
             if a == "commit_evidence" and enforce:
                 # only (call, path) pairs that exist: one alternative per call with that call's listed paths
                 # (qwen2.5:7b invented 'lag_vs_xu100' 8 times although the error listed the real fields)
