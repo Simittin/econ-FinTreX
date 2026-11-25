@@ -209,21 +209,28 @@ def offered_functions(s: AnalysisSession) -> list[dict]:
                     sec["enum"] = [*sec["enum"], NOT_IN_UNIVERSE]
             if a == "select_universe" and enforce:
                 props = f["function"]["parameters"]["properties"]
+                props.pop("question_dates", None)
+                props.pop("date_role", None)
                 if s.date_spans and not s.blocked:
-                    # the model reads the question's dates and declares them; the harness verifies them and
-                    # derives end and start (a free `start` / `end` is not offered)
+                    # the harness reads the question's dates and derives end and start (a free `start` / `end` is
+                    # not offered); the model declares only what needs the language: a date with several readings
+                    # or none, and the role of a single date
                     props.pop("end", None)
                     props.pop("start", None)
-                    day = {"anyOf": [{"type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}$"}, {"type": "null"}]}
-                    props["question_dates"] = {"type": "array", "minItems": 1, "items": {
-                        "type": "object", "additionalProperties": False, "required": ["quote", "first_day", "last_day"],
-                        "properties": {"quote": {"type": "string", "maxLength": 80}, "first_day": day, "last_day": day}}}
-                    props["date_role"] = {"type": "string", "enum": ["AS_OF", "SINCE", "DURING"]}
+                    need = set()
+                    if s.dates_to_declare:
+                        day = {"anyOf": [{"type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}$"}, {"type": "null"}]}
+                        props["question_dates"] = {"type": "array", "minItems": 1, "items": {
+                            "type": "object", "additionalProperties": False,
+                            "required": ["quote", "first_day", "last_day"],
+                            "properties": {"quote": {"type": "string", "maxLength": 80}, "first_day": day,
+                                           "last_day": day}}}
+                        need.add("question_dates")
+                    if len(s.date_spans) == 1:
+                        props["date_role"] = {"type": "string", "enum": ["AS_OF", "SINCE", "DURING"]}
+                        need.add("date_role")
                     f["function"]["parameters"]["required"] = sorted(
-                        set(f["function"]["parameters"]["required"]) | {"question_dates", "date_role"})
-                else:
-                    props.pop("question_dates", None)
-                    props.pop("date_role", None)
+                        set(f["function"]["parameters"]["required"]) | need)
             if a == "commit_evidence" and enforce:
                 # only (call, path) pairs that exist: one alternative per call with that call's listed paths
                 # (qwen2.5:7b invented 'lag_vs_xu100' 8 times although the error listed the real fields)

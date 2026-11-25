@@ -223,6 +223,19 @@ def check_declaration(question: str, quote: str, first: str | None, last: str | 
         return f"'{quote}': first_day and last_day must be YYYY-MM-DD dates (or both null: not a date)"
     if f > la:
         return f"'{quote}': first_day {first} is after last_day {last}"
+    # A quote that writes days names exactly those days: one day ('01.01.2024') is first_day = last_day = that
+    # day; two days ('01.01.2024 – 10.09.2026') are its first and its last day (observed: '01.01.2024' declared
+    # as 2024-01-01..2026-09-10 and '31.12.2025' as the whole of December). The message gives the right reading.
+    day_spans = [s for s in spans if s.days]
+    if day_spans and len(day_spans) == len(spans):
+        firsts, lasts = day_spans[0].days, day_spans[-1].days
+        if first not in firsts or last not in lasts or (len(day_spans) == 1 and first != last):
+            if len(day_spans) == 1:
+                right = " or ".join(f"first_day = last_day = {d}" for d in firsts)
+                return f"'{quote}' is one day: {right}"
+            return (f"'{quote}' runs from its first to its last day: first_day = {' or '.join(firsts)}, "
+                    f"last_day = {' or '.join(lasts)}")
+        return None
     ends = {first, last}
     for s in spans:
         if s.kind == "triple":                    # its readings are the check (one order of its numbers)
