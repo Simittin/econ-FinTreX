@@ -77,11 +77,19 @@ def main(argv=None) -> int:
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--types", nargs="*", default=None)
     ap.add_argument("--valid-share", type=float, default=0.1)
+    ap.add_argument("--keep-actions", nargs="*", default=None,
+                    help="keep only questions concluded with one of these actions (e.g. the candidate labels, to add "
+                         "positive examples; the others are logged as filtered)")
+    ap.add_argument("--id-prefix", default="", help="prefix of the question ids (a second run merged into a first)")
     a = ap.parse_args(argv)
     out_dir = ROOT / a.out
     out_dir.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
     recs = generate(a.n_train, a.n_test, a.seed, a.types, db=out_dir / "check.db")
+    if a.id_prefix:
+        recs = [r for r in recs if not r.get("sample")]          # the samples belong to the first run only
+        for r in recs:
+            r["id"] = f"{a.id_prefix}_{r['id']}"
     (out_dir / "questions.jsonl").write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in recs),
                                              encoding="utf-8")
     print(f"{len(recs)} questions generated ({len(generate.rejected)} rejected before the run)", flush=True)
@@ -116,6 +124,9 @@ def main(argv=None) -> int:
                   f"{line['action'] or '-':<34} {('; '.join(why))[:110]}", flush=True)
             if why:
                 files["failures"].write(json.dumps({**line, "record": rec}, ensure_ascii=False) + "\n")
+                continue
+            if a.keep_actions is not None and line["action"] not in a.keep_actions:
+                stats[f"{rec['split']}_filtered"] += 1
                 continue
             if rec["split"] == "test":
                 files["test_questions"].write(json.dumps({**rec, "reference": line}, ensure_ascii=False) + "\n")
