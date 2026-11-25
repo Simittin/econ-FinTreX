@@ -400,3 +400,23 @@ def test_scaled_numbers_are_checked_at_their_precision():
     assert not number_supported("652 milyon", v) and not number_supported("651.16", v)
     assert not number_supported("65,1 milyon", v)
     assert _tokens("651,16 milyon TL, 5 binde, 7 milyonluk") == ["651,16 milyon", "5", "7"]
+
+
+def test_the_data_quality_check_is_that_of_the_analysis(db):
+    """Observed: on a THYAO question the model checked AKBNK with an invented bundle and got PASS; for a
+    universe-wide question it spent minutes listing 30 stocks. The harness fills the check itself."""
+    from bist_harness.harness.agent import offered_functions
+    s = AnalysisSession("THYAO 01.01.2025 – 10.09.2026 döneminde nasıl?", db_path=db)
+    s.step("advance")
+    s.step("select_universe", {"tickers": ["THYAO"]})
+    s.step("plan_analysis", {"states": ["LOAD_FUNDAMENTALS"]})
+    s.step("advance")
+    s.step("advance")
+    assert s.state == "CHECK_DATA_QUALITY"
+    fn = [f for f in offered_functions(s) if f["function"]["name"] == "check_data_quality"][0]
+    assert fn["function"]["parameters"]["properties"] == {}
+    r = s.step("check_data_quality", {"tickers": ["AKBNK"], "bundle": {"x": 1}})
+    args = s.calls[r["call_id"]]["args"]
+    assert r["ok"] and args["tickers"] == ["THYAO"] and args["start"] == "2025-01-01"
+    assert args["needs_fundamentals"] is True and args.get("bundle") is None
+

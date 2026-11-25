@@ -230,3 +230,17 @@ def test_rows_are_named_by_a_name_also_in_a_logged_output():
     shown = [ln.split(" = ", 1)[0] for ln in path_preview(out, 16, "rank_sector_relative_strength")]
     peers = [p for p in shown if ".peers[" in p]
     assert peers and all(".peers[ticker=" in p for p in peers)
+
+
+def test_a_ticker_list_with_all_sectors_does_not_make_one_peer_group():
+    """Observed: ALL_SECTORS given with the 30 study stocks ranked them as ONE peer group (one 'sector median'
+    across 30 sectors). The list only selects the stocks reported; each keeps its own sector."""
+    from bist_harness.sector import ALL_SECTORS
+    some = ["GUBRF", "ASELS", "AKBNK", "BIMAS"]
+    out = tools.rank_sector_relative_strength(sector=ALL_SECTORS, tickers=some, date="2026-06-30", windows=[20])
+    w = out["windows"]["20d"]
+    assert "sector_median_return" not in w and {p["ticker"] for p in w["peers"]} == set(some)
+    full = tools.rank_sector_relative_strength(sector=ALL_SECTORS, date="2026-06-30", windows=[20])["windows"]["20d"]
+    own = {p["ticker"]: p["lag_vs_sector_median"] for p in full["peers"]}
+    assert all(p["lag_vs_sector_median"] == own[p["ticker"]] for p in w["peers"])    # the same own-sector lags
+

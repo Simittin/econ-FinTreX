@@ -79,11 +79,12 @@ def sector_names() -> list[str]:
 def resolve_group(sector: str | None = None, tickers=None) -> tuple[str, list[str]]:
     """Explicit tickers win; otherwise match a group name, a document sector label or a member ticker
     (Turkish-insensitive; partial names ok when they point to a single group)."""
+    if sector == ALL_SECTORS:       # every stock against its own sector; tickers only select the stocks reported
+        return ALL_SECTORS, ([t.strip().upper().replace(".IS", "") for t in tickers] if tickers else
+                             sorted(t for m in build_sector_peer_groups().values() for t in m))
     if tickers:
         tickers = [t.strip().upper().replace(".IS", "") for t in tickers]
         return (sector or "CUSTOM"), tickers
-    if sector == ALL_SECTORS:
-        return ALL_SECTORS, sorted(t for m in build_sector_peer_groups().values() for t in m)
     if not sector:
         raise ValueError("Give either a sector name or an explicit ticker list")
     groups = build_sector_peer_groups()
@@ -107,8 +108,8 @@ def rank_sector_relative_strength(sector: str | None = None, tickers=None, as_of
                                   windows=DEFAULT_WINDOWS, lag_threshold: float = -0.05) -> dict:
     """Peer returns, sector median, lag score and rank for each window, as of a date <= AS_OF.
     sector = ALL_SECTORS: every stock of the study universe against its own sector (_rank_all)."""
-    if sector == ALL_SECTORS and not tickers:
-        return _rank_all(as_of, windows, lag_threshold)
+    if sector == ALL_SECTORS:
+        return _rank_all(as_of, windows, lag_threshold, resolve_group(sector, tickers)[1] if tickers else None)
     name, members = resolve_group(sector, tickers)
     as_of = min(pd.Timestamp(as_of or config.AS_OF), pd.Timestamp(config.AS_OF))
     panel = get_close_panel(members, warmup=True)
@@ -165,12 +166,14 @@ def rank_sector_relative_strength(sector: str | None = None, tickers=None, as_of
     return result
 
 
-def _rank_all(as_of, windows, lag_threshold) -> dict:
+def _rank_all(as_of, windows, lag_threshold, only=None) -> dict:
     """One ranking per sector group, merged: each stock keeps its own sector's median and strength; the list
-    runs from the most lagging stock of the whole universe."""
+    runs from the most lagging stock of the whole universe. `only`: report these stocks, each still against its
+    own sector (observed: given ALL_SECTORS with the 30 study stocks, they were ranked as ONE peer group)."""
     parts = [rank_sector_relative_strength(g, None, as_of, windows, lag_threshold)
              for g in build_sector_peer_groups()]
-    out = {"sector": ALL_SECTORS, "members": sorted(t for p in parts for t in p["members"]),
+    keep = set(only) if only else None
+    out = {"sector": ALL_SECTORS, "members": sorted(t for p in parts for t in p["members"] if not keep or t in keep),
            "as_of": max(p["as_of"] for p in parts), "windows": {},
            "warnings": list(dict.fromkeys(w for p in parts for w in p["warnings"]))}
     for key in dict.fromkeys(k for p in parts for k in p["windows"]):
@@ -178,6 +181,9 @@ def _rank_all(as_of, windows, lag_threshold) -> dict:
         peers = sorted(({**x, "sector": g, "sector_median_return": w["sector_median_return"],
                          "sector_strong": w["sector_strong"]} for g, w in found for x in w["peers"]),
                        key=lambda x: x["lag_vs_sector_median"])
+        peers = [x for x in peers if not keep or x["ticker"] in keep]
+        if not peers:
+            continue
         in_strong = [x for x in peers if x["sector_strong"]]
         out["windows"][key] = {
             "start_date": min(w["start_date"] for _, w in found), "end_date": max(w["end_date"] for _, w in found),
@@ -195,6 +201,7 @@ def sector_catchup_events(sector=None, tickers=None, window: int = 20, lag_thres
     """(name, members, laggard events) of a peer group, or of every sector group for ALL_SECTORS (each stock
     against its own sector; the events carry their sector)."""
     name, members = resolve_group(sector, tickers)
+    # ALL_SECTORS: events of every sector, each stock against its own sector; tickers only select the stocks kept
     groups = list(build_sector_peer_groups().items()) if name == ALL_SECTORS else [(name, members)]
     xu = get_index_history(warmup=True)["close"]
     frames = []
@@ -205,6 +212,8 @@ def sector_catchup_events(sector=None, tickers=None, window: int = 20, lag_thres
         if len(ev):
             frames.append(ev.assign(sector=g))
     ev = pd.concat(frames, ignore_index=True).sort_values("date").reset_index(drop=True) if frames else pd.DataFrame()
+    if name == ALL_SECTORS and tickers and len(ev):
+        ev = ev[ev["ticker"].isin(members)].reset_index(drop=True)
     return name, members, ev
 
 

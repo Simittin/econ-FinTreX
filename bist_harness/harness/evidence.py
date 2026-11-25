@@ -83,7 +83,10 @@ SCALES = {"bin": 1e3, "thousand": 1e3, "milyon": 1e6, "million": 1e6, "mn": 1e6,
           "mlr": 1e9, "bn": 1e9, "trilyon": 1e12, "trillion": 1e12}
 _S = "|".join(sorted(SCALES, key=len, reverse=True))
 # A percent sign before the number (Turkish: '%20') or after it ('20%') is part of the written number.
-_NUM = re.compile(rf"(?<![\w.,])(?:%\s?)?[-+−]?\d+(?:[.,]\d+)*(?:\s?%|\s(?:{_S})(?![^\W\d_]))?", re.IGNORECASE)
+# Scientific notation is how small tool values are shown to the model ('-4e-05'), so it is a written number too
+# (observed: '-4e-05' copied from the evidence was read as '-4' and refused three times).
+_NUM = re.compile(rf"(?<![\w.,])(?:%\s?)?[-+−]?\d+(?:[.,]\d+)*(?:[eE][-+]?\d+(?![\w]))?(?:\s?%|\s(?:{_S})(?![^\W\d_]))?",
+                  re.IGNORECASE)
 _SCALE_END = re.compile(rf"\s({_S})$", re.IGNORECASE)
 _YEAR = re.compile(r"^(19|20)\d{2}$")
 
@@ -203,9 +206,11 @@ def _readings(token: str) -> list[float]:
 
 
 def _decimals(token: str) -> int:
+    """Decimal places the number is written with; '4e-05' has 5 (its precision is 0.00001, not 1)."""
     t = token.replace("%", "").strip()
+    t, _, exp = t.lower().partition("e")
     m = re.search(r"[.,](\d+)$", t)
-    return len(m.group(1)) if m else 0
+    return (len(m.group(1)) if m else 0) + (max(0, -int(exp)) if exp.lstrip("+-").isdigit() else 0)
 
 
 def _same(a: float, c: float, d: int) -> bool:

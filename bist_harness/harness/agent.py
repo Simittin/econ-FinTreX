@@ -25,6 +25,7 @@ from pathlib import Path
 
 from .. import config, tools
 from . import evidence as E
+from ..sector import ALL_SECTORS
 from ..tools import ENVELOPE_KEYS, NOISE_KEYS, PREVIEW_LINES, RESULT_FIELDS, output_notes
 from .session import DATE_PARAMS, AnalysisSession
 from .states import (ACTIONS, DEFAULT_DB, NOT_EVIDENCE_TOOLS, NOT_IN_UNIVERSE, STATE_TOOLS, STATES,
@@ -66,14 +67,12 @@ ACTION_DOCS = {
     "advance": "Move to the next state, or to a later state `to`, skipping states this question does not need "
                "(`reason` required when skipping). Mandatory states cannot be skipped. From BUILD_EVIDENCE.."
                "RUN_BACKTEST you may go back to an analysis state.",
-    "select_universe": "Choose the focus `tickers` (list) and/or a `sector`. `end` = the date the question asks about "
-                       f"(YYYY-MM-DD, at most {config.AS_OF}). When the question writes dates, declare them instead "
-                       "in `question_dates` (one {quote, first_day, last_day} per date) with `date_role` (AS_OF, "
-                       "SINCE or DURING); the harness checks them and sets the period. Leave `start` empty: "
-                       "statistics and backtests need the full history (a "
-                       "'20-day window' is a tool parameter, not the analysis period). A question about stocks needs "
-                       f"no sector. Only if the question asks about a SECTOR that is not in the list: "
-                       f"sector='{NOT_IN_UNIVERSE}'. Call it once.",
+    "select_universe": "Choose the focus `tickers` (list) and/or a `sector`. The harness reads the question's dates "
+                       "and sets the period; `question_dates` / `date_role`, when offered, give only what it cannot "
+                       f"read. Without a date in the question: `end` = the date asked about (at most {config.AS_OF}); "
+                       "leave `start` empty (statistics and backtests need the full history). Sector: none for a "
+                       f"question about stocks; '{ALL_SECTORS}' for the whole market or every sector; "
+                       f"'{NOT_IN_UNIVERSE}' only for one sector that is not in the list. Call it once.",
     "plan_analysis": "Plan the analysis once, right after select_universe: `states` = ONLY the optional analysis "
                      "states this question needs; the others are skipped. CALCULATE_TECHNICALS: indicator values "
                      "and support/resistance on a date. RUN_SECTOR_RELATIVE_ANALYSIS: sector lag and ranking. "
@@ -186,6 +185,10 @@ def offered_functions(s: AnalysisSession) -> list[dict]:
     choices = tools.param_choices((s.universe or {}).get("tickers")) if enforce else None
     out = [function_schema(n, tools.REGISTRY[n], tools.REGISTRY[n].__doc__ or n, enforce, choices, s.cfg.tool_doc_chars)
            for n in s.allowed_tools() if n not in skip]
+    if enforce:
+        for f in out:
+            if f["function"]["name"] in tools.HARNESS_FILLED:     # the harness fills its arguments
+                f["function"]["parameters"] = {"type": "object", "properties": {}, "required": []}
     if enforce and s.tool_dates:
         # the date range of a call comes from the question: its dates are the only values (or none: the
         # harness then uses the question's period)

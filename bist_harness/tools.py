@@ -493,6 +493,13 @@ PARAM_GRAMMARS = {"pattern": _pattern_grammar}
 # the evaluation and opens data mining over settings.
 HIDDEN_FROM_MODEL = {"config_overrides": "indicator settings are fixed (indicators.DEFAULT_CONFIG)"}
 
+# Tools whose arguments the harness fills itself in configurations C-E: the model only calls them. The data
+# quality of an analysis is that of ITS stocks, ITS period and the data ITS plan needs, all known to the harness
+# (observed: the model checked AKBNK with an invented bundle on a THYAO question and got PASS; listing the 30
+# stocks of a universe-wide question took the 7B model minutes).
+HARNESS_FILLED = {"check_data_quality": "the harness checks this analysis: its stocks and period (select_universe) "
+                                        "and the fundamental / macro data its plan needs"}
+
 # Parameters that are deliberately NOT a closed set, with the reason. Every tool parameter must be either in
 # param_choices or here (tests/test_schema.py): a new parameter forces this decision instead of being forgotten.
 OPEN_PARAMS = {

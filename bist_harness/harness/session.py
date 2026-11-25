@@ -384,6 +384,8 @@ class AnalysisSession:
                         f"question needs, from {PLANNABLE}; the others will be skipped. Then call advance.")
             return "Call advance."
         if s in REQUIRED_TOOL and not self._has_run(REQUIRED_TOOL[s]):
+            if REQUIRED_TOOL[s] in tools.HARNESS_FILLED and self.cfg.enforce_states:
+                return f"Call {REQUIRED_TOOL[s]} with no arguments: {tools.HARNESS_FILLED[REQUIRED_TOOL[s]]}."
             return f"Call {REQUIRED_TOOL[s]} (mandatory in this state), with the rule or tickers behind the question."
         if s == "CHECK_DATA_QUALITY":
             return "Data quality checked. Call advance (or advance(to=..., reason=...) to the next state you need)."
@@ -450,6 +452,11 @@ class AnalysisSession:
             return self._result(False, "TOOL_NOT_ALLOWED_IN_STATE",
                                 f"'{name}' belongs to {home}; tools allowed in {self.state}: {self.allowed_tools()}",
                                 "tool", name, args)
+        if name in tools.HARNESS_FILLED and self.cfg.enforce_states:
+            plan, per = self.plan or [], self.period or {}
+            args = {"tickers": list((self.universe or {}).get("tickers", [])), "start": per.get("start"),
+                    "end": per.get("end"), "needs_fundamentals": "LOAD_FUNDAMENTALS" in plan,
+                    "needs_macro": "LOAD_MACRO_CONTEXT" in plan}
         hidden = sorted(set(args) & set(tools.HIDDEN_FROM_MODEL)) if self.cfg.enforce_states else []
         if hidden:
             return self._result(False, "BAD_ARGUMENTS", f"{hidden} cannot be set in the harness: "
