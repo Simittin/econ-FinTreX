@@ -13,10 +13,10 @@ import pandas as pd
 
 from . import config
 from .backtest import run_backtest
-from .data import get_close_panel, get_index_history, get_stock_history
+from .data import get_stock_history
 from .events import EVENT_FAMILIES, condition_query, detect_reversal_events
 from .patterns import _parse
-from .sector import catchup_events, resolve_group
+from .sector import resolve_group
 from .variants import VARIANTS, filter_signals
 
 
@@ -38,13 +38,12 @@ def _technical_signals(spec, start, end) -> pd.DataFrame:
 
 
 def _catchup_signals(spec, start, end) -> pd.DataFrame:
-    _, members = resolve_group(spec.get("sector"), spec.get("tickers"))
-    panel = get_close_panel(members, warmup=True).dropna(how="all")
-    xu = get_index_history(warmup=True)["close"]
-    ev = catchup_events(panel, xu, spec.get("window", 20), spec.get("lag_threshold", -0.05),
-                        forward=(spec.get("hold", 10),), require_strong_sector=spec.get("require_strong_sector", True),
-                        only_worst=spec.get("only_worst", True), episode_gap=spec.get("episode_gap", 10),
-                        start=start, end=end)
+    from .sector import sector_catchup_events
+    _, _, ev = sector_catchup_events(spec.get("sector"), spec.get("tickers"), spec.get("window", 20),
+                                     spec.get("lag_threshold", -0.05), forward=(spec.get("hold", 10),),
+                                     require_strong_sector=spec.get("require_strong_sector", True),
+                                     only_worst=spec.get("only_worst", True), episode_gap=spec.get("episode_gap", 10),
+                                     start=start, end=end)
     return ev[["date", "ticker"]] if len(ev) else pd.DataFrame(columns=["date", "ticker"])
 
 

@@ -205,3 +205,18 @@ def test_the_model_sees_the_news_themselves():
     assert any(p.startswith("events[") and p.endswith(".summary") for p in shown)   # what the disclosure says
     assert any(p.startswith("events[") and p.endswith(".category") for p in shown)
 
+
+def test_the_universe_wide_scan_compares_each_stock_with_its_own_sector():
+    """Doc section 33: 'which stocks lag a strong sector in the BIST 100?' needs every sector at once."""
+    from bist_harness.sector import ALL_SECTORS
+    out = tools.rank_sector_relative_strength(sector=ALL_SECTORS, date="2026-09-10", windows=[20])
+    w = out["windows"]["20d"]
+    assert w["n_sectors"] > 10 and len(w["peers"]) == len(out["members"])
+    lags = [p["lag_vs_sector_median"] for p in w["peers"]]
+    assert lags == sorted(lags)                                            # the most lagging of the universe first
+    assert all({"sector", "sector_strong", "sector_median_return"} <= set(p) for p in w["peers"])
+    first_strong = next(p for p in w["peers"] if p["sector_strong"])
+    assert w["most_lagging_in_strong_sector"] == first_strong["ticker"]
+    shown = _shown("rank_sector_relative_strength", {"sector": ALL_SECTORS, "windows": [20]})
+    assert "windows.20d.most_lagging_in_strong_sector" in shown and any(p.endswith(".sector") for p in shown)
+

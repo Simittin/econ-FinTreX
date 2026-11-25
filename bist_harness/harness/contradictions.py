@@ -50,8 +50,10 @@ def _catch_up(calls: dict) -> list[dict]:
     out = []
     ranks = _ok_calls(calls, "rank_sector_relative_strength")
     if ranks:
+        # a laggard whose own sector is strong (a universe-wide scan gives each stock its own sector's strength)
         hits = [(c["call_id"], w) for c in ranks for w, v in (c["output"].get("windows") or {}).items()
-                if v.get("sector_strong") and any(p.get("is_laggard") for p in v.get("peers", []))]
+                if any(p.get("is_laggard") and p.get("sector_strong", v.get("sector_strong"))
+                       for p in v.get("peers", []))]
         if not hits:
             out.append(_finding("NO_LAGGARD_IN_STRONG_SECTOR", a, ranks[-1]["call_id"],
                                 "no window shows a laggard (lag <= -5 points) in a STRONG sector (median > 0 and "
@@ -281,9 +283,11 @@ def _catchup_situation(e: dict, c: dict, focus) -> tuple[str, str, str | None] |
         return None
     w = (c["output"].get("windows") or {}).get(win) or {}
     peer = next((p for p in w.get("peers", []) if p.get("ticker") == stock), {})
+    # a universe-wide scan (ALL_SECTORS) gives each stock its own sector's strength
+    strong = peer.get("sector_strong", w.get("sector_strong"))
     if focus and stock not in focus:
         problem = f"{stock} is not a stock this analysis is about ({sorted(focus)})"
-    elif not w.get("sector_strong"):
+    elif not strong:
         problem = f"the sector is not strong in the {win} window"
     elif not peer.get("is_laggard"):
         problem = f"{stock} is not a laggard in the {win} window"

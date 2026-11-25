@@ -283,3 +283,14 @@ def test_catch_up_backtest_must_test_the_committed_window(tmp_path):
     windows = {"20d": _w(True, True)}
     s = _catchup_session(tmp_path, windows, "windows.20d.peers[ticker=A].lag_vs_sector_median", bt_window=60)
     assert CU not in s.legal_actions() and "CATCHUP_WINDOW_MISMATCH" in _rules(s)
+
+
+def test_a_universe_wide_lag_is_judged_on_the_stocks_own_sector(tmp_path):
+    """With ALL_SECTORS each stock carries its own sector's strength; the window has none of its own."""
+    windows = {"20d": {"peers": [{"ticker": "A", "is_laggard": True, "sector_strong": True},
+                                 {"ticker": "B", "is_laggard": True, "sector_strong": False}]}}
+    s = _catchup_session(tmp_path, windows, "windows.20d.peers[ticker=A].lag_vs_sector_median")
+    assert CU in s.legal_actions()
+    s = _catchup_session(tmp_path, windows, "windows.20d.peers[ticker=B].lag_vs_sector_median")
+    assert CU not in s.legal_actions() and "CATCHUP_SITUATION_NOT_COMMITTED" in _rules(s)
+

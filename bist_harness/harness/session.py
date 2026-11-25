@@ -22,6 +22,7 @@ import pandas as pd
 
 from .. import config, quality, tools
 from ..data import load_universe
+from ..sector import ALL_SECTORS
 from . import dates as D
 from . import evidence as E
 from .contradictions import find_contradictions, unsupported_candidates
@@ -645,6 +646,8 @@ class AnalysisSession:
                 notes.append(f"sector {group} does not contain {[t for t in named if t not in members]}; peer group "
                              f"= {'their own sector ' + own[0] if len(own) == 1 else 'none (different sectors)'}")
                 group, members = resolve_group(own[0]) if len(own) == 1 else (None, [])
+        if group == ALL_SECTORS and not focus:
+            focus = list(load_universe("core")["ticker"])   # the universe-wide scan: the study's own stocks
         focus = focus or members
         if outside:
             new_issues.append(quality._issue("SECTOR_NOT_IN_UNIVERSE",
