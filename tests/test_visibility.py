@@ -244,3 +244,40 @@ def test_a_ticker_list_with_all_sectors_does_not_make_one_peer_group():
     own = {p["ticker"]: p["lag_vs_sector_median"] for p in full["peers"]}
     assert all(p["lag_vs_sector_median"] == own[p["ticker"]] for p in w["peers"])    # the same own-sector lags
 
+
+
+# ----------------------------------------------------------------------------- the answer of the question is shown
+def test_the_same_week_fx_relationship_is_shown():
+    """Sample question 5 asks whether the weekly returns are related to the FX change: the same-week correlation
+    (EREGL 2025: -0.49, p=0.0002) was hidden and only the next-week one (0.18, p=0.20) shown, so the model could
+    only answer 'no relation'. Same-week and next-week are two results, each must be shown with its p-value."""
+    shown = _shown("get_macro_context", {"ticker": "EREGL", "start": "2025-01-01", "end": "2025-12-31"},
+                   "2025 yılında dolar/TL ne kadar değişti ve EREGL'in haftalık getirileri kurdaki değişimle "
+                   "ilişkili mi?", named=["EREGL"])
+    for p in ("same_period.correlation", "same_period.p_value", "next_period.correlation", "next_period.p_value"):
+        assert f"fx_stock_relationship.{p}" in shown, p
+    assert "series.usdtry.change_pct" in shown
+
+
+def test_the_out_of_sample_result_is_shown():
+    """Sample question 2 asks whether the pattern persists out of sample: the out-of-sample count and rate were
+    crowded out by the in-sample regime breakdown (only the out-of-sample net mean was shown)."""
+    shown = _shown("test_weekday_pattern", {"ticker": "ARCLK", "pattern": "MON- => TUE-",
+                                            "in_sample_start": "2024-04-01", "in_sample_end": "2024-12-31",
+                                            "out_sample_start": "2025-01-02", "out_sample_end": "2026-09-10"},
+                   "ARCLK hissesinde 1 Nisan 2024 – 31 Aralık 2024 döneminde 'Pazartesi düşüşü sonrası Salı "
+                   "düşüş' örüntüsü var mı? 2 Ocak 2025 – 10 Eylül 2026 döneminde de devam ediyor mu?")
+    for f in ("n_condition", "p_outcome_given_condition", "p_outcome_unconditional"):
+        for period in ("in_sample", "out_of_sample"):
+            assert f"periods.{period}.{f}" in shown, (period, f)
+
+
+def test_the_quarter_labels_are_shown_when_the_call_asks_for_horizons():
+    """'Is the latest quarter improving?': with horizons=[1, 5, 20] in the call, the abnormal returns of those
+    horizons filled the lines and no quarter label was shown."""
+    shown = _shown("calculate_fundamental_change", {"ticker": "ARCLK", "start": "2024-01-01", "horizons": [1, 5, 20]},
+                   "İyileşen çeyreklerin ardından hisse 1, 5 ve 20 günde endeksi geçmiş mi? Son açıklanan çeyrek "
+                   "iyileşen mi?", named=["ARCLK"])
+    labels = [p for p in shown if p.endswith(".label")]
+    assert labels and labels[0] == "quarters[period=2026/Q2].label"           # the latest quarter first
+    assert any(p.startswith("group_comparison.IMPROVING.abn_vs_xu100_") for p in shown)
