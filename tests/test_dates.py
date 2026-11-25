@@ -159,3 +159,23 @@ def test_no_date_and_an_unanswerable_date_need_no_declaration(tmp_path):
     assert r["ok"] and "question_dates" not in fn["parameters"]["properties"] and s.analysis_date == AS_OF
     s, fn, r = _start(tmp_path, "THYAO'nun 15 Ekim 2026 kapanışı?", tickers=["THYAO"])
     assert r["ok"] and s.blocked and "question_dates" not in fn["parameters"]["properties"]
+
+
+def test_a_period_before_the_data_is_unsafe_and_one_starting_before_it_is_cut(tmp_path):
+    """Bars before ANALYSIS_START are indicator warm-up only. Observed: '31.12.2023 itibarıyla' was refused as
+    'start 2024-01-01 is after end 2023-12-31' (no safe exit: the model repeated the call), and a '2023 yılında'
+    period was accepted and analysed on warm-up bars."""
+    start = config.ANALYSIS_START
+    s, _, r = _start(tmp_path, "31.12.2023 itibarıyla THYAO alt Bollinger bandında mıydı?", tickers=["THYAO"],
+                     date_role="AS_OF")
+    assert r["ok"] and s.blocked and s.legal_actions() == ["ANALYSIS_UNSAFE"]
+    assert {i["code"] for i in s.issues} == {"PERIOD_BEFORE_DATA"}
+    s, _, r = _start(tmp_path, "THYAO 2023 yılında hafta günü örüntüsü gösteriyor mu?", tickers=["THYAO"],
+                     start="2023-01-01", end="2023-12-31")
+    assert r["ok"] and s.blocked and {i["code"] for i in s.issues} == {"PERIOD_BEFORE_DATA"}
+    s, _, r = _start(tmp_path, "THYAO 2023 yılında nasıldı?", tickers=["THYAO"], end="2023-12-31")
+    assert r["ok"] and s.blocked
+    s, _, r = _start(tmp_path, "THYAO 01.06.2023'ten beri sektörünün gerisinde mi?", tickers=["THYAO"],
+                     date_role="SINCE")
+    assert r["ok"] and not s.blocked and s.period == {"start": start, "end": AS_OF}
+    assert min(s.tool_dates) == start and "data start" in r["detail"]

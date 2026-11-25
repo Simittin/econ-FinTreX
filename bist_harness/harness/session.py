@@ -710,6 +710,24 @@ class AnalysisSession:
         if q_date and e > pd.Timestamp(q_date):
             e = pd.Timestamp(q_date)
             notes.append(f"period end set to {q_date}, the date the question is asked at")
+        # The data start bounds the period like AS_OF does: bars before ANALYSIS_START are indicator warm-up only.
+        # A period wholly before it has no data ('31.12.2023 itibarıyla', '2023 yılında'): ANALYSIS_UNSAFE (it
+        # was refused as 'start after end', which the model repeated until the session was aborted). A period
+        # that only starts before it ('2023'ten beri') is read from the data start, as one running past the data
+        # end is read up to AS_OF.
+        data_start = pd.Timestamp(config.ANALYSIS_START)
+        if e < data_start:
+            new_issues.append(quality._issue("PERIOD_BEFORE_DATA",
+                                             f"requested period ends {e.date()}, before the data start "
+                                             f"{config.ANALYSIS_START}", source="select_universe"))
+            notes.append(f"period end {e.date()} is before the data start {config.ANALYSIS_START}: ANALYSIS_UNSAFE")
+            s = min(s, e)
+        elif s < data_start:
+            notes.append(f"period start {s.date()} is before the data start {config.ANALYSIS_START}: the analysis "
+                         f"starts at {config.ANALYSIS_START}")
+            s = data_start
+            q_start = max(q_start, config.ANALYSIS_START) if q_start else q_start
+            q_days = sorted({max(d, config.ANALYSIS_START) for d in q_days})
         if s > e:
             return self._result(False, "BAD_ARGUMENTS", f"start {s.date()} is after end {e.date()}",
                                 name="select_universe", args=args)
