@@ -4,6 +4,8 @@ Runs on a CUDA GPU with >= 24 GB (AWS g5.2xlarge / g6.2xlarge); setup: setup_ec2
 
     python train_qlora.py --data data --out out                  # data/train.jsonl, data/valid.jsonl
     python train_qlora.py --data data --out out --epochs 2 --keep-advance 0.5
+    python train_qlora.py --data data --out out --max-hours 5                       # session 1 (Kaggle: 12 h max)
+    python train_qlora.py --data data --out out --max-hours 5 --resume prev/out/ckpt  # session 2, 3, ...
 
 Input: the JSONL written by scripts/build_finetune_data.py, one example per line:
 {"messages": [system, user, assistant], "meta": {...}}. The system and user messages are exactly what the model
@@ -45,6 +47,19 @@ def percentile(xs: list[int], q: float) -> int:
     return xs[min(len(xs) - 1, int(q * len(xs)))] if xs else 0
 
 
+def latest_checkpoint(path: str | None) -> str | None:
+    """The checkpoint-N directory with the highest N under path (path itself if it is one)."""
+    if not path:
+        return None
+    p = Path(path)
+    if p.name.startswith("checkpoint-"):
+        return str(p)
+    found = sorted((c for c in p.rglob("checkpoint-*") if c.is_dir()), key=lambda c: int(c.name.split("-")[-1]))
+    if not found:
+        raise SystemExit(f"no checkpoint-* directory under {p}")
+    return str(found[-1])
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", default="data")
@@ -58,6 +73,11 @@ def main() -> int:
     ap.add_argument("--keep-advance", type=float, default=1.0, help="share of plain advance turns kept")
     ap.add_argument("--check", type=int, default=40, help="validation examples answered greedily after training")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--eval-n", type=int, default=150, help="validation examples used for the eval loss")
+    ap.add_argument("--max-hours", type=float, default=0, help="save a checkpoint and stop after this many hours "
+                    "of training (0 = no limit); the next session continues with --resume")
+    ap.add_argument("--resume", default=None, help="checkpoint directory, or a directory holding checkpoint-N "
+                    "directories (the latest is used), of a previous session")
     ap.add_argument("--no-gguf", action="store_true")
     ap.add_argument("--gguf-dir", default=None, help="work directory of the GGUF export (~35 GB of intermediate "
                     "files; on Kaggle use /tmp/gguf, the output directory holds only 20 GB)")
@@ -72,12 +92,24 @@ def main() -> int:
     from unsloth.chat_templates import train_on_responses_only
     from datasets import Dataset
     from trl import SFTConfig, SFTTrainer
+    from transformers import TrainerCallback
 
+    class StopAfter(TrainerCallback):
+        """Save a checkpoint and stop once --max-hours of training have passed (a Kaggle session lasts 12 h)."""
+        def __init__(self, seconds: float):
+            self.seconds, self.t0 = seconds, time.time()
+
+        def on_step_end(self, args, state, control, **kw):
+            if time.time() - self.t0 > self.seconds:
+                control.should_save = control.should_training_stop = True
+
+    resume = latest_checkpoint(a.resume)
     model, tok = FastLanguageModel.from_pretrained(a.base, max_seq_length=a.max_len, load_in_4bit=True, dtype=None)
 
     # ---- data: the chat template of the model itself (the same Qwen2.5 ChatML that Ollama's qwen2.5 uses)
     train_rows = thin_advance(load(Path(a.data) / "train.jsonl"), a.keep_advance, a.seed)
     valid_rows = load(Path(a.data) / "valid.jsonl")
+    eval_rows = random.Random(a.seed).sample(valid_rows, min(a.eval_n, len(valid_rows)))
 
     def encode(rows):
         texts, lens, dropped = [], [], 0
@@ -92,7 +124,7 @@ def main() -> int:
         return texts, lens, dropped
 
     tr_text, tr_len, tr_drop = encode(train_rows)
-    va_text, va_len, va_drop = encode(valid_rows)
+    va_text, va_len, va_drop = encode(eval_rows)
     tokens = {"train_examples": len(tr_text), "train_dropped_too_long": tr_drop, "train_tokens": sum(tr_len),
               "valid_examples": len(va_text), "valid_dropped_too_long": va_drop,
               "tokens_per_example": {"mean": round(sum(tr_len) / max(1, len(tr_len))), "p50": percentile(tr_len, .5),
@@ -109,23 +141,31 @@ def main() -> int:
     params = set(inspect.signature(SFTConfig.__init__).parameters)
     cfg = dict(output_dir=str(out / "ckpt"), per_device_train_batch_size=1, gradient_accumulation_steps=a.grad_accum,
                num_train_epochs=a.epochs, learning_rate=a.lr, lr_scheduler_type="cosine", warmup_ratio=0.03,
-               weight_decay=0.0, logging_steps=5, save_strategy="no", optim="adamw_8bit", seed=a.seed,
+               weight_decay=0.0, logging_steps=5, save_strategy="steps", save_steps=50, save_total_limit=1,
+               optim="adamw_8bit", seed=a.seed,
                bf16=is_bf16_supported(), fp16=not is_bf16_supported(), report_to="none",
                dataset_text_field="text", packing=False)
     cfg["max_seq_length" if "max_seq_length" in params else "max_length"] = a.max_len
     cfg["eval_strategy" if "eval_strategy" in params else "evaluation_strategy"] = "epoch" if va_text else "no"
     trainer = SFTTrainer(model=model, tokenizer=tok, train_dataset=Dataset.from_dict({"text": tr_text}),
                          eval_dataset=Dataset.from_dict({"text": va_text}) if va_text else None,
-                         args=SFTConfig(**{k: v for k, v in cfg.items() if k in params}))
+                         args=SFTConfig(**{k: v for k, v in cfg.items() if k in params}),
+                         callbacks=[StopAfter(a.max_hours * 3600)] if a.max_hours else None)
     # loss on the assistant answer only (the call); the prompt (rules, catalogue, observation) is context
     trainer = train_on_responses_only(trainer, instruction_part="<|im_start|>user\n",
                                       response_part="<|im_start|>assistant\n")
     t0 = time.time()
-    result = trainer.train()
-    log = {"seconds": round(time.time() - t0), "metrics": result.metrics, "history": trainer.state.log_history,
+    result = trainer.train(resume_from_checkpoint=resume)
+    step, steps = trainer.state.global_step, trainer.state.max_steps
+    log = {"seconds": round(time.time() - t0), "resumed_from": resume, "step": step, "max_steps": steps,
+           "finished": step >= steps, "metrics": result.metrics, "history": trainer.state.log_history,
            "args": vars(a)}
     (out / "train_log.json").write_text(json.dumps(log, indent=1, default=str))
-    print(f"trained in {log['seconds']} s: {result.metrics}", flush=True)
+    print(f"trained in {log['seconds']} s, step {step}/{steps}: {result.metrics}", flush=True)
+    if step < steps:
+        print(f"STOPPED after --max-hours {a.max_hours} at step {step}/{steps}; the checkpoint is in {out / 'ckpt'}. "
+              f"Start the next session with --resume pointing at it.", flush=True)
+        return 0
     model.save_pretrained(str(out / "lora"))
     tok.save_pretrained(str(out / "lora"))
 
@@ -179,9 +219,10 @@ def main() -> int:
                         "--outtype", "f16"], check=True)
         subprocess.run([str(quantize), str(f16), str(work / "fintrex-qwen-q4_k_m.gguf"), "Q4_K_M"], check=True)
         f16.unlink()
-    q4 = [p for p in work.rglob("*.gguf") if "q4_k_m" in p.name.lower()]
+    dirs = [d for d in (work, Path(f"{work}_gguf")) if d.exists()]   # unsloth writes to <dir>_gguf
+    q4 = [p for d in dirs for p in d.rglob("*.gguf") if "q4_k_m" in p.name.lower()]
     if not q4:
-        print("no Q4_K_M GGUF found in", work, [str(p) for p in work.rglob("*.gguf")], flush=True)
+        print("no Q4_K_M GGUF found in", dirs, [str(p) for d in dirs for p in d.rglob("*.gguf")], flush=True)
         return 1
     final = out / "fintrex-qwen-q4_k_m.gguf"
     if q4[0].resolve() != final.resolve():

@@ -28,6 +28,8 @@ Veri [scripts/build_finetune_data.py](../scripts/build_finetune_data.py) ile ür
 4. Hücreleri bir kez elle çalıştır ve kurulumun hata vermediğini gör. Sonra **Save Version → Save & Run All** ile tam çalıştırmayı başlat. Bu modda tarayıcı kapansa da çalışma sürer.
 5. Bitince sürümün **Output** sekmesinden `out/fintrex-qwen-q4_k_m.gguf`, `tokens.json`, `check.json` ve `train_log.json` dosyalarını indir. Sonra 5. adıma geç.
 
+**Tam veri birden fazla oturumda eğitilir.** T4'te 17,4 milyon token için yaklaşık 14 saat eğitim gerekir. Kaggle oturumu ise en fazla 12 saat sürer. Her oturum `MAX_HOURS` saat (varsayılan 5) eğitir, `out/ckpt`'ye checkpoint kaydeder ve durur. Sonraki oturumda **Add Input → Notebook Output Files** ile bu notebook'un en son sürümü eklenir; notebook checkpoint'i bulur ve eğitime oradan devam eder. Eğitimi bitiren son oturum check ve GGUF'u üretir. Veri seti dosyaları `runs/kaggle_full/` klasöründedir.
+
 GGUF'un ara dosyaları (yaklaşık 35 GB) `/tmp`'ye yazılır, çünkü Kaggle'ın çıktı klasörü 20 GB ile sınırlı. T4 bf16 desteklemez; betik fp16'ya kendisi geçer. Kaggle oturumu en fazla 12 saat sürer.
 
 ## 0. Bir kez: GPU kotası
