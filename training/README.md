@@ -55,11 +55,14 @@ Onay birkaç saat, bazen bir gün sürebilir.
 
 ```powershell
 $IP = "<makinenin public IP'si>"
-$KEY = "C:\yol\fintrex.pem"
+$KEY = "C:\fintrex\fintrex.pem"
+icacls $KEY /inheritance:r /grant:r "$($env:USERNAME):R"   # ssh, herkesin okuyabildiği anahtarı reddeder
 ssh -i $KEY ubuntu@$IP "mkdir -p ~/fintrex/data"
 scp -i $KEY training\setup_ec2.sh training\train_qlora.py ubuntu@${IP}:~/fintrex/
-scp -i $KEY runs\ft_pilot\train.jsonl runs\ft_pilot\valid.jsonl ubuntu@${IP}:~/fintrex/data/
+scp -i $KEY runs\kaggle_full\train.jsonl runs\kaggle_full\valid.jsonl ubuntu@${IP}:~/fintrex/data/
 ```
+
+Tam veri `runs/kaggle_full/` klasöründe (8.494 eğitim, 1.152 doğrulama örneği). A10G'de 1 epoch yaklaşık 5 saat sürer. `--max-hours` gerekmez.
 
 Yalnızca bu dosyalar yüklenir. `.env` ve veri klasörü **yüklenmez**.
 
@@ -70,7 +73,7 @@ ssh -i fintrex.pem ubuntu@<IP>
 cd ~/fintrex && bash setup_ec2.sh                       # ~10 dk
 source ~/ft/bin/activate
 tmux new -s ft                                          # bağlantı koparsa eğitim sürer (tmux attach -t ft)
-python train_qlora.py --data data --out out --epochs 1  # pilot: eğitim ~20-40 dk, GGUF ~15 dk
+python train_qlora.py --data data --out out --epochs 1  # tam veri: eğitim ~5 saat, GGUF ~15 dk
 ```
 
 Çıktılar `out/` klasörüne yazılır:
@@ -86,7 +89,11 @@ Bu dosyaları kontrol etmek için `cat out/tokens.json out/train_log.json | head
 ```powershell
 scp -i $KEY ubuntu@${IP}:~/fintrex/out/fintrex-qwen-q4_k_m.gguf C:\fintrex\
 scp -i $KEY ubuntu@${IP}:~/fintrex/out/tokens.json ubuntu@${IP}:~/fintrex/out/check.json ubuntu@${IP}:~/fintrex/out/train_log.json C:\fintrex\
+scp -i $KEY -r ubuntu@${IP}:~/fintrex/out/lora C:\fintrex\                          # teslim edilecek adaptör (safetensors)
+scp -i $KEY ubuntu@${IP}:~/fintrex/out/fintrex-lora-f16.gguf C:\fintrex\            # aynı adaptör, Ollama ADAPTER için
 ```
+
+Teslimde yalnızca `lora/adapter_model.safetensors` verilir. `fintrex-lora-f16.gguf` aynı adaptörün GGUF biçimidir; Ollama'da `FROM qwen2.5:7b` ve `ADAPTER` ile çalıştırmak için kullanılır.
 
 İndirme bitince EC2'de makineyi **Terminate** et. Açık kalan makine saat başı ücretlendirilir. Sadece "Stop" edilirse de disk ücreti işlemeye devam eder.
 

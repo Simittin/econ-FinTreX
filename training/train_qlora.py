@@ -60,6 +60,24 @@ def latest_checkpoint(path: str | None) -> str | None:
     return str(found[-1])
 
 
+def lora_gguf(out: Path, lc: Path) -> None:
+    """The adapter alone as GGUF (out/fintrex-lora-f16.gguf), for Ollama's `FROM qwen2.5:7b` + `ADAPTER`: the
+    submission holds only the adapter, so this runs exactly what is submitted. A failure here does not stop the
+    run (the merged GGUF still follows)."""
+    try:
+        if not (lc / "convert_lora_to_gguf.py").exists():
+            subprocess.run(["git", "clone", "--depth", "1", "https://github.com/ggml-org/llama.cpp", str(lc)],
+                           check=True)
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "gguf", "sentencepiece", "protobuf"],
+                       check=True)
+        subprocess.run([sys.executable, str(lc / "convert_lora_to_gguf.py"), str(out / "lora"),
+                        "--base-model-id", "Qwen/Qwen2.5-7B-Instruct", "--outtype", "f16",
+                        "--outfile", str(out / "fintrex-lora-f16.gguf")], check=True)
+        print(f"LoRA GGUF: {out / 'fintrex-lora-f16.gguf'}", flush=True)
+    except (subprocess.CalledProcessError, OSError) as ex:
+        print(f"LoRA GGUF export failed ({type(ex).__name__}: {ex}); convert out/lora later", flush=True)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", default="data")
@@ -168,6 +186,8 @@ def main() -> int:
         return 0
     model.save_pretrained(str(out / "lora"))
     tok.save_pretrained(str(out / "lora"))
+    if not a.no_gguf:
+        lora_gguf(out, Path(a.llama_cpp))
 
     # ---- quick check: greedy answers on validation turns (no constrained decoding here, Ollama adds it)
     FastLanguageModel.for_inference(model)
