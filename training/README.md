@@ -90,10 +90,9 @@ Bu dosyaları kontrol etmek için `cat out/tokens.json out/train_log.json | head
 scp -i $KEY ubuntu@${IP}:~/fintrex/out/fintrex-qwen-q4_k_m.gguf C:\fintrex\
 scp -i $KEY ubuntu@${IP}:~/fintrex/out/tokens.json ubuntu@${IP}:~/fintrex/out/check.json ubuntu@${IP}:~/fintrex/out/train_log.json C:\fintrex\
 scp -i $KEY -r ubuntu@${IP}:~/fintrex/out/lora C:\fintrex\                          # teslim edilecek adaptör (safetensors)
-scp -i $KEY ubuntu@${IP}:~/fintrex/out/fintrex-lora-f16.gguf C:\fintrex\            # aynı adaptör, Ollama ADAPTER için
 ```
 
-Teslimde yalnızca `lora/adapter_model.safetensors` verilir. `fintrex-lora-f16.gguf` aynı adaptörün GGUF biçimidir; Ollama'da `FROM qwen2.5:7b` ve `ADAPTER` ile çalıştırmak için kullanılır.
+Teslimde yalnızca `lora/adapter_model.safetensors` verilir (`scripts/build_submission.py`). Yerelde birleştirilmiş GGUF (`fintrex-qwen-q4_k_m.gguf`) kullanılır, çünkü Ollama 0.40 ayrı LoRA adaptörü yüklemiyor ("LoRA adapters are no longer supported"). Bu GGUF, aynı adaptörün temel modelle birleştirilmiş halidir. `fintrex-lora-f16.gguf` da eğitimde üretilir, ama Ollama'da kullanılamaz.
 
 İndirme bitince EC2'de makineyi **Terminate** et. Açık kalan makine saat başı ücretlendirilir. Sadece "Stop" edilirse de disk ücreti işlemeye devam eder.
 
