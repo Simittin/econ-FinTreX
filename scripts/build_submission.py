@@ -13,6 +13,7 @@ pip_freeze.txt, base_model_revision.txt). Layout written to --out (default submi
   adapter/adapter_model.safetensors  the LoRA adapter (the only model weights submitted)
   adapter/adapter_config.json
   traces/*.json                      one trace per scenario (training/try_model.py --model <fine-tuned>)
+  rag/*.json                         knowledge base and source metadata (scripts/build_rag.py, run first)
 
 Items still missing are listed under "pending" in the manifest instead of being invented.
 """
@@ -153,7 +154,13 @@ def main() -> int:
     if len(traces) < 5:
         pending.append(f"traces: {len(traces)}/5 scenarios (run training/try_model.py --model {a.model} on the "
                        "instructor's five questions)")
-    pending.append("RAG file (knowledge-base documents and source metadata, JSON): not built yet")
+    rag = []
+    for p in sorted((out / "rag").glob("*.json")) if (out / "rag").exists() else []:
+        kb = json.loads(p.read_text(encoding="utf-8"))
+        rag.append({"file": f"rag/{p.name}", "bytes": p.stat().st_size, "sha256": sha256(p),
+                    "documents": len(kb["documents"]), "sources": list(kb.get("sources", {}))})
+    if not rag:
+        pending.append("RAG file: run scripts/build_rag.py, then rebuild")
 
     manifest = {"project": "FinTreX - Integrated BIST 100 Agentic Financial Analytics Harness (CSE-481)",
                 "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -168,7 +175,11 @@ def main() -> int:
                 "adapter": {"format": "PEFT LoRA, safetensors", **adapter},
                 "finetune": files,
                 "traces": traces,
-                "rag": None,
+                "rag": {"builder": "scripts/build_rag.py", "files": rag,
+                        "contents": "knowledge_base.json: sources (publisher, URL, point-in-time rule, files with "
+                                    "SHA-256), datasets, tool / harness action / MCP descriptions, glossary; "
+                                    "news.json: KAP disclosures; company_events.json: financial report "
+                                    "publications and capital increases"} if rag else None,
                 "pending": pending}
     (out / "submission.json").write_text(json.dumps(manifest, indent=1, ensure_ascii=False), encoding="utf-8")
     print(json.dumps({"out": str(out), "adapter_sha256": adapter["adapter_model.safetensors"]["sha256"],
