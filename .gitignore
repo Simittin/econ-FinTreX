@@ -8,3 +8,6 @@ __pycache__/
 
 # harness decision log (SQLite, local runs)
 runs/
+
+# built by scripts/build_submission.py (adapter 160 MB, data 65 MB: too large for git)
+submission/

@@ -1,0 +1,2 @@
+# shell scripts run on Linux (training/setup_ec2.sh on AWS): keep LF even with core.autocrlf on Windows
+*.sh text eol=lf
