@@ -1,314 +1,302 @@
-# FinTreX — BIST 100 Agentic Financial Analytics Harness
+# FinTreX: BIST 100 Ajan Tabanlı Finansal Analiz Sistemi
 
-CSE-481 Mühendislik Ekonomisi dönem projesi (Akdeniz Üniversitesi, Dr. Alper Özcan). Teslim: **30.11.2026**.
+CSE-481 Mühendislik Ekonomisi dönem projesi (Akdeniz Üniversitesi).
 
-Seçilmiş 30 BIST 100 hissesi için **eğitim amaçlı** bir finansal araştırma sistemi. Tek bir "al/sat" tahmin modeli değil:
+FinTreX, seçilmiş 30 BIST 100 hissesi hakkındaki araştırma sorularını **yerel çalışan, ince ayarlı küçük bir dil modeliyle** cevaplayan eğitim amaçlı bir analiz sistemidir. Model hesap yapmaz. Sayıları deterministik Python araçları üretir, analizin her adımını bir durum makinesi (harness) denetler ve her sonuç kanıtı ve karar kaydıyla birlikte saklanır.
 
 > LLM yorumlar ve açıklar. Python araçları hesaplar. Harness kontrol eder. Backtest doğrular. Kanıt kaydedilir. Son kararı insan verir. Model yerel çalışır.
 
-> ⚠️ Yalnızca eğitim ve araştırma içindir. Aracı kuruma bağlanmaz, emir göndermez, gerçek para yönetmez, yatırım tavsiyesi vermez. Final sistemde bulut yapay zekâ API'si (ChatGPT, Claude, Gemini…) **kullanılamaz**; model internetsiz, yerelde çalışmalıdır.
-
-**Notlandırma:** Model canlı test edilecek. Önceden verilmeyen, örnek sorulara benzeyen ama farklı hisse, sektör ve tarihli sorular sorulacak. Ölçülenler: sayısal halüsinasyon, hatalı araç çağrısı, 10.09.2026 sonrası bilgi kullanımı, kanıtsız sonuç, izin verilen eylem seti dışına çıkma, tekrarlanabilirlik.
+> ⚠️ Yalnızca eğitim ve araştırma içindir. Sistem aracı kuruma bağlanmaz, emir göndermez, para yönetmez ve yatırım tavsiyesi vermez. Çalışma anında bulut yapay zekâ API'si kullanılmaz; model internetsiz, yerelde Ollama ile çalışır.
 
 ---
 
-## 1. Durum
+## 1. Amaç
 
-| Adım | İçerik | Durum |
+Sistem dört tür soruyu kanıta dayalı olarak cevaplar:
+
+| Senaryo | Örnek soru | Ana araç |
 |---|---|---|
-| 1 | Fiyat verisi, indikatörler, teknik olaylar, destek/direnç, sektör göreli gücü, hafta günü örüntüleri, backtest | ✅ |
-| 2 | Temel veriler: KAP'taki orijinal XBRL rakamları, açıklama zamanı, sektöre özel metrikler, iyileşen çeyrek, açıklama sonrası anormal getiri | ✅ |
-| 3 | Makro (EVDS, TCMB, FRED), veri kalitesi ve risk kapısı, sermaye artırımı fiyat düzeltmeleri | ✅ |
-| 4a | 15 MCP aracı ([tools.py](bist_harness/tools.py)) ve MCP sunucusu ([mcp_server.py](mcp_server.py)) | ✅ |
-| 4b | Harness ([bist_harness/harness](bist_harness/harness)): 17 adım ve araç izinleri, kanıt paketi, açıklama denetimi, risk kapısı, karar kaydı ve replay (SQLite), insan onayı, deney anahtarları B–E. Bkz. 6a | ✅ |
-| 4c | Haber katmanı: KAP bildirimleri ([news.py](bist_harness/news.py)) ✅ · Konuşma katmanı (hocanın video listesi bekleniyor) ⏳ · Varyant E haber filtresi (KAP risk vetosu) ✅ | kısmen |
-| 4d | Strateji varyantları A–E (doküman 29. bölüm) | ⏳ |
-| 5 | İnce ayar verisi (soru → araç çağrısı → araç çıktısı → açıklama), QLoRA, Ollama ile yerel çalıştırma | ⏳ |
-| 6 | Harness deneyleri A–E, temel model ile ince ayarlı modelin karşılaştırması, raporlar, demo | ⏳ |
+| Sektöre göre geride kalma ve yetişme | "Perakendede son 20 günde sektör medyanının en çok gerisinde kalan hisse hangisi? Benzer farklar geçmişte kapanmış mı?" | `rank_sector_relative_strength` |
+| Hafta günü örüntüsü | "THYAO'da Pazartesi–Çarşamba düşüş, Perşembe–Cuma yükseliş örüntüsü var mı, örneklem dışında sürüyor mu?" | `test_weekday_pattern` |
+| Teknik dönüş olayları | "ASELS kaç kez alt Bollinger bandına dokundu, kaçında 5 gün içinde yükseldi?" | `detect_reversal_events` |
+| Temel veri ve bilanço tepkisi | "TUPRS'un FAVÖK marjı ve Net Borç/FAVÖK'ü nasıl değişti, açıklama sonrası getiriler nasıldı?" | `calculate_fundamental_change` |
 
-Otomatik testler: **88 test** (`python -m pytest -q`).
+Bunlara ek olarak makro (kur, faiz, enflasyon), haber (KAP bildirimleri) ve tavsiye niteliğindeki sorular da yanıtlanır. Cevaplanamayan sorular **güvenli biçimde reddedilir**: analiz tarihinden sonrası, kapsam dışı hisse veya sektör, veri dönemi öncesi.
+
+Her cevap sekiz eylemden biriyle biter: `HOLD`, `WATCH`, `INVESTIGATE`, `POTENTIAL_CATCH_UP_CANDIDATE`, `TECHNICAL_REVERSAL_CANDIDATE`, `FUNDAMENTAL_IMPROVEMENT_CANDIDATE`, `REJECT_SIGNAL`, `ANALYSIS_UNSAFE`. Al/sat eylemi yoktur.
+
+**Zaman kuralı:** veri dönemi 01.01.2024 – 10.09.2026. Analiz tarihi (`AS_OF`) 10.09.2026'dır; bu tarihten sonra yayımlanmış hiçbir bilgi kullanılmaz. 2023 verisi yalnızca indikatörlerin ısınması için okunur.
 
 ---
 
-## 2. Hızlı başlangıç
+## 2. Mimari
 
-Python **3.14** ile test edildi (Windows). Repoda veri anlık görüntüleri (snapshot) bulunduğu için analiz araçları internet gerektirmez.
+```
+Soru
+ │
+ ▼
+fintrex-qwen:7b (Ollama, yerel)    soruyu anlar, her turda tek bir fonksiyon çağırır, kanıta dayalı açıklama yazar
+ │  JSON çağrı (şemayla zorlanmış)
+ ▼
+Harness (bist_harness/harness)     17 durumlu akış, durum başına izinli araçlar, kanıt kaydı, sayı denetimi,
+ │                                 risk kapısı, eylem seti, insan onayı, SQLite karar kaydı, replay
+ ▼
+15 deterministik araç (tools.py)   bütün sayıları hesaplar; MCP sunucusu (mcp_server.py) üzerinden de sunulur
+ │
+ ▼
+Analiz modülleri + data/           indikatör, olay, sektör, örüntü, backtest, temel veri, makro, haber;
+                                   10.09.2026'da kesilmiş, internetsiz çalışan veri anlık görüntüsü
+```
+
+Bir sorunun akışı:
+1. **SELECT_UNIVERSE:** model hisse veya sektörü ve tarihleri seçer. Tek okunuşlu tarihleri harness kendisi okur; model yalnızca belirsiz tarihleri bildirir.
+2. Planlanan analiz durumlarında ilgili araçlar çağrılır. Tarihleri soru belirler, eksik olanları harness doldurur.
+3. **BUILD_EVIDENCE:** model değer yazmaz, araç çıktısındaki bir **yolu** gösterir (`windows.20d.peers[ticker=MAVI].lag_vs_sector_median`). Değeri harness okur ve kaydeder (E1, E2, …).
+4. **RUN_BACKTEST:** sinyal varsa kuralı, yoksa referans amaçlı bir trend testi maliyet senaryolarıyla sınanır.
+5. **RISK_GATE:** veri kalitesi ve look-ahead denetimi yapılır; sonuç izin verilen eylemleri daraltır.
+6. **GENERATE_EXPLANATION:** açıklamadaki her sayı ve tarih kaydedilmiş bir kanıttan gelmek zorundadır. Atıf yapılmayan ya da türetilmiş sayı reddedilir.
+7. **HUMAN_REVIEW → LOG_AND_CLOSE:** insan sonucu onaylar, değiştirir ya da reddeder. Her şey `runs/*.db`'ye yazılır.
+
+---
+
+## 3. Kullanılan teknolojiler
+
+| Alan | Kullanılan |
+|---|---|
+| Dil ve analiz | Python 3.14, pandas, NumPy, SciPy (istatistiksel testler), PyArrow (Parquet) |
+| İndikatörler | pandas ile elle yazıldı: SMA, EMA, KAMA, RSI, MACD, Bollinger, ATR, Supertrend, Ichimoku |
+| Araç protokolü | MCP (`mcp` 2.3, stdio) |
+| Harness kaydı | SQLite (oturum, adım, araç çağrısı, kanıt, sonuç, insan kararı) |
+| Tarih okuma | Babel (Unicode CLDR): Türkçe ve İngilizce tarih biçimleri |
+| Temel model | Qwen2.5-7B-Instruct (Alibaba Qwen) |
+| İnce ayar | QLoRA, Unsloth, TRL, PEFT, bitsandbytes; AWS EC2 g6.2xlarge (NVIDIA L4 24 GB) |
+| Yerel çalıştırma | Ollama 0.40, GGUF Q4_K_M (llama.cpp), çıktı biçimi JSON şemasıyla zorlanır |
+| Test | pytest: 261 test, ağ gerektirmez |
+
+---
+
+## 4. Veri
+
+| Katman | Kaynak | Dosya |
+|---|---|---|
+| Günlük fiyatlar (98 hisse ve XU100) | Yahoo Finance (yfinance) | `data/raw/*.parquet` |
+| Bilançolar | **KAP**: orijinal XBRL rakamları ve yayın zamanı (1.728 rapor) | `data/fundamentals/` |
+| Kur ve TÜFE | TCMB EVDS (TÜFE: TÜİK) | `data/macro/` |
+| Politika faizi | TCMB bir hafta repo (yürürlük tarihiyle) | `data/macro/policy_rate.parquet` |
+| Fed hedef aralığı | FRED DFEDTARU / DFEDTARL | `data/macro/` |
+| Haberler | KAP bildirimleri (~55 bin olay; tarih, kategori, KAP linki) | `data/news/kap_news.parquet` |
+| Hisse evreni | 30 ana hisse ve 68 emsal hisse, 19 sektör grubu | `config/universe.csv` |
+| Sermaye artırımları | Yahoo'nun düzeltmediği 6 artırım (oranlar KAP'tan) | `config/corporate_actions.csv` |
+
+**Point-in-time ilkeleri:**
+- Bilançolar çeyrek sonuna göre değil, **KAP yayın zamanına** göre kullanılır. 18:00'den önce yayımlanan rapor o günün, sonra yayımlanan ertesi işlem gününün olayıdır.
+- Her makro gözlem yayın tarihini taşır. Örneğin M ayının TÜFE'si M+1 ayının 3'ünde bilinir.
+- Fintables gibi kaynaklar rakamları sonradan enflasyonla yeniden ifade ettiği için ana kaynak olarak kullanılmadı; bu, look-ahead demektir. KAP'taki orijinal rakamlar, açıklandıkları gün bilinen değerlerdir.
+- Fiyat verisinde Yahoo'nun atladığı sermaye artırımları düzeltildi. Örneğin CCOLA'daki %1000 bedelsiz artırım, düzeltilmeden −%91'lik sahte bir düşüş gibi görünüyordu.
+
+---
+
+## 5. Araçlar
+
+| Araç | Ne hesaplar |
+|---|---|
+| `get_stock_history`, `get_index_history` | Fiyat özeti, dönem getirisi, düzeltme uyarıları |
+| `calculate_indicators` | Bir tarihteki indikatör değerleri ve durumları |
+| `detect_reversal_events` | 19 teknik olay; epizod sayısı, 5 günlük başarı, 1/3/5/10 günlük dönüş gücü, tekli ve birleşik koşullar |
+| `find_support_resistance` | O tarihte bilinen destek ve direnç seviyeleri, dokunuşlar |
+| `rank_sector_relative_strength` | Sektör medyanına göre fark, sıralama, geçmişte farkın kapanma oranı |
+| `test_weekday_pattern` | Örneklem içi ve dışı gerçekleşme, binom testi ve Welch t-testi (Bonferroni), maliyet sonrası getiri |
+| `get_fundamental_metrics` | KAP'tan çeyreklik metrikler (sanayi, banka, sigorta), yayın zamanı, olay günü |
+| `calculate_fundamental_change` | Çeyreklik ve yıllık değişim, iyileşen çeyrek etiketi, açıklama sonrası anormal getiri (XU100'e ve emsallere göre) |
+| `get_macro_context` | Kur, TÜFE, politika faizi, Fed; hisse verilirse kur ile haftalık getiri ilişkisi |
+| `get_news_events` | KAP bildirimleri, olay kategorisi ve kategori sayımları (bağlam kanıtıdır, yön belirtmez) |
+| `get_speech_features` | Konuşma ve video katmanı. Onaylı transkript yüklenmediği için `NOT_AVAILABLE` döner |
+| `run_backtest` | 4 maliyet senaryosu, Sharpe (politika faizine göre), maksimum düşüş, kazanma oranı, XU100'e ve faize göre fark, reel getiri, walk-forward dilimleri |
+| `check_data_quality` | PASS / PASS_WITH_WARNINGS / INVESTIGATE / ANALYSIS_UNSAFE / HARD_BLOCK |
+| `build_evidence_bundle` | Bir analizin çağrıları ve kanıt seti |
+
+Her araç JSON'a çevrilebilen bir `dict` döner. Koşullar, olaylar ve sektörler yalnızca kapalı listelerden adla verilir; serbest ifade çalıştırılmaz.
+
+**Strateji varyantları A–E** ([variants.py](bist_harness/variants.py)) aynı teknik sinyali katman katman süzer: A yalnızca teknik, B sektör desteği ekler, C iyileşen çeyreği, D makro risk rejimi dışında olmayı, E KAP haber risk vetosunu. Beşi aynı backtest metrikleriyle karşılaştırılır. Her filtre yalnızca sinyal günü kapanışında bilinen bilgiyi kullanır.
+
+---
+
+## 6. Harness
+
+| Kural | Ne yapar |
+|---|---|
+| Durum izinleri | 17 durumun her biri yalnızca kendi araçlarını açar. Zorunlu durumlar atlanamaz, diğerleri gerekçeyle atlanır |
+| Tarih sınırı | 10.09.2026 sonrası tarihli çağrı çalıştırılmaz. Soruda sonrası geçerse analiz `ANALYSIS_UNSAFE` olur. Veri dönemi öncesi dönem de `ANALYSIS_UNSAFE`, kısmen öncesi olan dönem 01.01.2024'e kırpılır |
+| Kanıt | Değer modelden değil, araç çıktısındaki yoldan okunur. Yalnızca listelenen yollar kabul edilir; en fazla 12 kanıt |
+| Açıklama denetimi | Her sayı ve tarih, aynı cümlede atıf yapılan kanıttan gelmelidir. Modelin türettiği sayı (15/24 → %62,5) reddedilir |
+| Risk kapısı | HARD_BLOCK ya da ANALYSIS_UNSAFE ise yalnızca `ANALYSIS_UNSAFE` seçilebilir. INVESTIGATE ise aday etiketleri yasaktır |
+| Aday etiketleri | `*_CANDIDATE` için hem kendi analiz aracından hem `run_backtest`'ten kanıt gerekir |
+| Güvenli başarısızlık | 3 reddedilen sonuçtan sonra harness sonucu kendisi yazar ve "zorlandı" olarak işaretler |
+| Kayıt ve replay | Her adım, çağrı, çıktı, kanıt ve karar SQLite'a yazılır (kod sürümü ve veri parmak iziyle). `replay` çağrıları yeniden çalıştırıp çıktıları karşılaştırır |
+
+Deney yapılandırmaları (`HarnessConfig.preset`): **B** yalnızca araçlar, **C** durumlar ve eylem seti, **D** kanıt, sayı denetimi ve risk kapısı, **E** bellek ve insan onayı (tam sistem). MCP sunucusu varsayılan olarak yalnızca harness'ı sunar (`start_analysis`, `observe`, `step`, `replay`). Böylece bir ajan araçlara harness'ı atlayarak erişemez.
+
+---
+
+## 7. Model ve ince ayar
+
+**Temel model:** `Qwen/Qwen2.5-7B-Instruct` ([Hugging Face](https://huggingface.co/Qwen/Qwen2.5-7B-Instruct), revizyon `a09a354`). Eğitimde `unsloth/Qwen2.5-7B-Instruct-bnb-4bit` olarak 4-bit yüklendi.
+
+**Eğitim verisi** ([scripts/build_finetune_data.py](scripts/build_finetune_data.py)):
+- **Soru bankası** ([questions.py](bist_harness/finetune/questions.py)) 9 soru tipi üretir: yetişme, evren, hafta günü, dönüş, temel veri, makro, haber, tavsiye ve cevaplanamayan sorular. Sorular Türkçe ve İngilizcedir ve tarih yazımları çeşitlidir. Bankada sayılar değil, doğru çağrılar tutulur.
+- **Usta ajan** ([expert.py](bist_harness/finetune/expert.py)) her soruyu harness'ın içinden, gerçek modelle aynı girdileri alarak çözer. Her tur bir eğitim örneğidir: modelin o turda gördüğü sistem ve kullanıcı istemi ile doğru çağrı.
+- Soruların %15'inde usta ajan bilerek bir hata yapar ve harness'ın reddinden sonra düzeltir. Model böylece hatadan dönmeyi de öğrenir.
+- Bir soru veriye ancak şu şartlarla girer: planlanan hata dışında her tur kabul edilmeli, dönem doğru okunmalı ve tuzak sorular `ANALYSIS_UNSAFE` ile bitmeli.
+- **Sonuç:** 8.494 eğitim ve 1.152 doğrulama örneği (17,3 milyon token). Ayrıca 85 soruluk bir test seti var. Test setindeki hisseler (PGSUS, CCOLA, KRDMD, TTKOM, ENJSA, MPARK), sektörler (telekomünikasyon, sağlık) ve aylar (Ekim–Aralık 2025) eğitimde hiç kullanılmadı.
+
+**Eğitim** ([training/train_qlora.py](training/train_qlora.py)):
+
+| Ayar | Değer |
+|---|---|
+| Yöntem | QLoRA (4-bit NF4 temel model, LoRA adaptörü) |
+| LoRA | r=16, alpha=32, dropout 0,05; attention ve MLP katmanlarının tamamı |
+| Optimizasyon | lr 2e-4, cosine, warmup %3, adamw_8bit, efektif batch 8, 1 epoch, en fazla 8.192 token |
+| Kayıp | Yalnızca modelin cevabı (çağrının kendisi) |
+| Ortam | AWS EC2 g6.2xlarge (NVIDIA L4 24 GB), 5,6 saat, 1.062 adım |
+
+**Yerel çalıştırma:** adaptör temel modelle birleştirilip GGUF Q4_K_M'ye çevrildi; bu, Ollama'daki `qwen2.5:7b` ile aynı sıkıştırma türüdür. [make_modelfile.py](training/make_modelfile.py), `qwen2.5:7b`'nin sohbet şablonunu birebir kopyalar. Böylece temel model ile ince ayarlı model yalnızca ağırlıklarında ayrılır. Çağrılar temperature 0 ve seed 0 ile, Ollama'nın `format` alanıyla JSON şemasına zorlanarak üretilir.
+
+---
+
+## 8. Sonuçlar
+
+**Doğrulama turları** (40 örnek, eğitim sonu):
+
+| | Pilot (1.165 örnek) | Tam eğitim (8.494 örnek) |
+|---|---|---|
+| Geçerli JSON | 40/40 | 40/40 |
+| Doğru fonksiyon | 37/40 | 40/40 |
+| Birebir aynı çağrı | 31/40 | 38/40 |
+| Doğrulama kaybı | 0,021 | 0,002 |
+
+**Test seti** (eğitimde hiç kullanılmamış 25 soru, model harness'ı baştan sona kendisi yürütür; [training/eval_models.py](training/eval_models.py)):
+
+| `fintrex-qwen:7b` | Sonuç |
+|---|---|
+| Usta ajanla aynı eylem | 18/25 |
+| Dönemi doğru okuma | 22/22 |
+| Tuzak soruda `ANALYSIS_UNSAFE` | 3/3 |
+| Aday etiketleri (2 teknik dönüş, 1 yetişme) | 3/3 |
+| Harness'ın zorladığı sonuç | 0 |
+| Geçersiz adımsız soru | 24/25 |
+
+Hataların çoğu işlem kuralı içermeyen sorularda (tavsiye, makro, haber) toplanıyor. Bu sorularda backtest yalnızca referans amaçlıdır ve beklenen eylem `WATCH` ya da `INVESTIGATE` iken model `REJECT_SIGNAL` seçiyor.
+
+---
+
+## 9. Kurulum ve çalıştırma
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\activate
 pip install -r requirements.txt
-python -m pytest -q            # 88 test
-python scripts/demo_harness.py # harness ile uçtan uca örnek analiz (modelsiz)
-python mcp_server.py           # MCP sunucusu (stdio)
+python -m pytest -q                    # 261 test, internet gerektirmez
 ```
 
-Araçları doğrudan Python'dan çağırmak için:
+**Modelle bir soru sormak** ([Ollama](https://ollama.com/download) kurulu olmalı):
 
-```python
-from bist_harness import tools as T
-
-T.rank_sector_relative_strength(tickers=["BIMAS", "MGROS", "MAVI"], date="2026-09-10", windows=[20])
-T.run_backtest({"type": "sector_catchup", "tickers": ["BIMAS", "MGROS", "MAVI"], "hold": 10},
-               start="2024-01-01", end="2026-09-10")
-T.test_weekday_pattern("THYAO", "MON-,TUE-,WED- => THU+,FRI+",
-                       in_sample_start="2024-01-01", in_sample_end="2025-12-31",
-                       out_sample_start="2026-01-01", out_sample_end="2026-09-10")
-T.detect_reversal_events("ASELS", event="BB_LOWER_TOUCH", start="2024-01-01", end="2026-09-10")
-T.calculate_fundamental_change("TUPRS", start="2024-01-01", end="2026-09-10")
-T.get_macro_context(start="2024-01-01", end="2026-09-10", ticker="EREGL")
-T.check_data_quality(tickers=["TUPRS"], needs_fundamentals=True)
+```powershell
+ollama pull qwen2.5:7b                                                     # sohbet şablonu için
+python training\make_modelfile.py --gguf C:\fintrex\aws_out\fintrex-qwen-q4_k_m.gguf
+ollama create fintrex-qwen:7b -f training\Modelfile
+python training\try_model.py --model fintrex-qwen:7b --question "2025 yılında dolar/TL ne kadar değişti ve EREGL'in haftalık getirileri kurdaki değişimle ilişkili mi?"
 ```
 
-Her araç düz bir `dict` döner (JSON'a çevrilebilir). Ortak alanlar: `tool`, `inputs`, `as_of`, `warnings`, hata durumunda `error`.
+Her soru için tam iz kaydı `runs/try_<model>/traces/` klasörüne yazılır. Kayıtta model ve digest, sistem ve kullanıcı istemleri, araç çağrıları, parametreleri ve çıktıları, kanıtlar, nihai yanıt, zaman damgaları, temperature ve seed bulunur.
+
+**Diğer giriş noktaları:**
+
+| Komut | Ne yapar |
+|---|---|
+| `python mcp_server.py` | MCP sunucusu (stdio); ajan yalnızca harness üzerinden çalışır |
+| `python scripts/demo_harness.py --auto-review` | Modelsiz, betikli uçtan uca örnek analiz |
+| `python training/eval_models.py --models qwen2.5:7b fintrex-qwen:7b --n 25` | Temel ve ince ayarlı modeli test setinde karşılaştırır |
+| `python scripts/build_finetune_data.py --out runs/finetune` | İnce ayar verisini yeniden üretir |
+| `python training/train_qlora.py --data data --out out` | QLoRA eğitimi, kontrol ve GGUF (GPU'da; adımlar [training/README.md](training/README.md)) |
+| `python scripts/build_rag.py`, sonra `python scripts/build_submission.py --train-out <eğitim çıktısı>` | Teslim paketini oluşturur |
 
 ---
 
-## 3. Mimari
+## 10. Teslim paketi
 
-```
-Yerel LLM (Ollama, ince ayarlı)          ← soruyu anlar, araç seçer, kanıta dayalı açıklama yazar   [5. adım]
-        │  araç çağrısı (JSON)
-Harness: durum makinesi + izinler        ← sıra, izinli araçlar, kanıt paketi, risk kapısı,          ✅
-         + kanıt + karar kaydı              izin verilen eylemler, insan onayı, replay
-        │  MCP (stdio)
-mcp_server.py → bist_harness/tools.py    ← 15 deterministik araç; tüm sayıları bunlar hesaplar       ✅
-        │
-bist_harness/* analiz modülleri          ← indikatör, olay, sektör, örüntü, temel veri, makro, kalite ✅
-        │
-data/ (sabit anlık görüntü)              ← 10.09.2026'da kırpılmış; internet gerekmez               ✅
-```
+`scripts/build_submission.py`, `submission/` klasörünü ve `submission.json` manifestini oluşturur:
 
-### Dosya yapısı
+| Dosya | İçerik |
+|---|---|
+| `code.zip` | Reponun commit edilmiş hali (araçlar, harness, MCP sunucusu, betikler, testler, veri) |
+| `finetune/` | `train.jsonl`, `valid.jsonl`, `test_questions.jsonl`, `config.json` (hiperparametreler, ortam, sonuçlar) |
+| `adapter/` | `adapter_model.safetensors` (LoRA adaptörü, SHA-256 manifestte) ve `adapter_config.json` |
+| `rag/` | `knowledge_base.json` (kaynak meta verileri; veri, araç ve MCP açıklamaları), `news.json` (KAP bildirimleri), `company_events.json` (bilanço yayımları, sermaye artırımları) |
+| `traces/` | Beş senaryonun soru-cevap iz kayıtları |
+
+Manifestte temel modelin adı, sürümü (Hugging Face revizyonu) ve kaynağı da yer alır.
+
+---
+
+## 11. Dosya yapısı
 
 ```
 bist_harness/
-  config.py        AS_OF, dönemler, maliyet senaryoları, sabitler
-  data.py          Yahoo fiyatları, Parquet önbelleği, AS_OF kırpması, sermaye artırımı düzeltmesi, işlem takvimi
-  indicators.py    SMA, EMA, KAMA, RSI, MACD, Bollinger, ATR, Supertrend, Ichimoku (pandas ile elle yazıldı)
-  events.py        19 teknik olay türü, piyasa durumu etiketleri, ileri getiri, koşul karşılaştırması
-  sr.py            Doğrulanmış pivotlardan destek/direnç seviyeleri ve dokunuşlar
-  sector.py        Sektör göreli gücü, geride kalma, tarihsel yetişme çalışması (grup adı, doküman sektör etiketi veya hisse koduyla)
-  patterns.py      Hafta günü ve çok günlü örüntüler, örneklem içi/dışı, istatistiksel testler
-  backtest.py      Olay tabanlı backtest, performans metrikleri
-  strategies.py    Strateji tanımı (dict) → sinyaller → backtest
-  kap.py           KAP ham verisinden rapor indeksi: yayın zamanı, olay günü, orijinal XBRL kalemleri
-  fundamentals.py  Point-in-time temel metrikler, değişim, iyileşen çeyrek, açıklama sonrası getiri
-  macro.py         Dolar/TL, Euro/TL, TÜFE, TCMB politika faizi, Fed; kur ile hisse ilişkisi
-  quality.py       Veri kalitesi ve risk kapısı
-  tools.py         15 MCP aracı (JSON giriş/çıkış)
-  harness/         states.py (adımlar, izinler, eylem seti) · session.py (oturum) · evidence.py (kanıt yolu, sayı denetimi)
-                   store.py (SQLite kayıt, bellek, replay) · review.py (terminalde insan onayı)
-config/
-  universe.csv            30 ana hisse (role=core) ve 68 emsal hisse (role=peer), 19 sektör grubu; ana hisselerde doküman sektörü ve Türkçesi
-  corporate_actions.csv   Yahoo'nun düzeltmediği sermaye artırımları (oranlar KAP'tan)
-data/
-  raw/                    99 Parquet dosyası: hisse fiyatları ve XU100 (02.01.2023 – 10.09.2026, önbellek)
-  fundamentals/           kap_reports.parquet (1.728 rapor, 98 hisse), kap_items.parquet (~1,2 milyon XBRL kalemi)
-  macro/                  usdtry, eurtry, cpi_index, policy_rate, fed_upper, fed_lower
-scripts/
-  fetch_kap_financial_reports.py   Eksik hisselerin KAP raporlarını çekmek için (TRALT/TRMET/TRENJ böyle eklendi)
-  demo_harness.py                  Senaryo 1'in harness üzerinden modelsiz, uçtan uca çalıştırılması
-runs/                     harness.db: karar kaydı (git'e girmez)
-mcp_server.py             MCP sunucusu (mcp 2.x, stdio)
-tests/                    88 test: look-ahead, formüller, temel veri, makro, kalite kapısı, MCP, ekip kararları, harness
+  config.py            AS_OF, dönemler, maliyet senaryoları
+  data.py              fiyatlar, AS_OF kırpması, sermaye artırımı düzeltmesi, işlem takvimi
+  indicators.py        indikatörler
+  events.py            19 teknik olay, piyasa durumu, ileri getiri, koşullar
+  sr.py                destek ve direnç
+  sector.py            sektör göreli gücü ve yetişme çalışması
+  patterns.py          hafta günü ve çok günlü örüntüler, istatistiksel testler
+  backtest.py          olay tabanlı backtest ve metrikler
+  strategies.py        strateji tanımı → sinyal → backtest
+  variants.py          strateji varyantları A–E
+  kap.py               KAP rapor indeksi ve XBRL kalemleri
+  fundamentals.py      point-in-time temel metrikler, iyileşen çeyrek, açıklama sonrası getiri
+  macro.py             kur, TÜFE, politika faizi, Fed
+  news.py              KAP bildirimleri ve kategorileri
+  quality.py           veri kalitesi ve risk kapısı
+  tools.py             15 araç
+  harness/             states, session, agent (Ollama), evidence, dates, entities, contradictions,
+                       store (SQLite), review, mcp_api
+  finetune/            questions.py (soru bankası), expert.py (usta ajan)
+config/                universe.csv, corporate_actions.csv, bist_listed.csv, glossary.csv
+data/                  raw/, fundamentals/, macro/, news/ (10.09.2026'da kesilmiş anlık görüntü)
+scripts/               build_finetune_data.py, merge_finetune_data.py, build_rag.py, build_submission.py,
+                       demo_harness.py, fetch_*.py
+training/              train_qlora.py, setup_ec2.sh, kaggle_train.ipynb, make_modelfile.py, try_model.py,
+                       eval_models.py
+tests/                 261 test: look-ahead, formüller, harness kuralları, tarih okuma, MCP, görünürlük
+mcp_server.py          MCP sunucusu
 ```
 
 ---
 
-## 4. Altın kurallar (her geliştirici için)
+## 12. Metodoloji tanımları
 
-1. **Hiçbir bilgi 10.09.2026'dan sonrasından gelemez.** Fiyat, bilanço, makro ve haber dahil. Veri katmanı kırpar, `quality.scan_lookahead` her araç çıktısında bunu tarar. Yeni kod bu kontrolleri atlamamalı.
-2. **t günündeki her değer sadece t ve öncesini kullanır.**
-   - RSI dipleri ve pivotlar doğrulandıkları gün olay sayılır.
-   - Ichimoku Chikou çizgisi geleceğe kaydırılmış haliyle kullanılmaz.
-   - Bilançolar çeyrek sonuna göre değil, **KAP yayın zamanına** göre kullanılır.
-3. **Eksik pencere istatistiğe girmez.** Kesimi aşan ileri getiri NaN (eksik) olur, sayılır ve uyarıyla raporlanır.
-4. **Tüm sayıları araçlar üretir.** LLM sadece araç çıktısındaki sayıları kullanabilir.
-5. **Araç adları dokümandaki 15 adla aynı kalır.** Yeni bir analiz eklemek gerekirse mevcut araca parametre olarak eklenir. Nedeni: final testi beklenen araç adlarını açıkça veriyor.
-6. **Araç çıktıları küçük kalmalı.** Bir sorunun tüm araç çıktıları toplamda yaklaşık 3 bin token'ı geçmemeli, çünkü model küçük. Tablolar `{"columns": [...], "rows": [[...]]}` biçiminde.
-7. **Metodoloji değişikliği öncesi ekip onayı alınır.** Aşağıdaki tanımların her biri bilinçli bir karar. Değiştirirsen testleri ve README'yi de güncelle.
-8. **Her değişiklikten sonra `python -m pytest -q` çalıştır.** Look-ahead testleri (`tests/test_no_lookahead.py`) kesilmiş veriyle yeniden hesaplama yapar.
-
----
-
-## 5. Veri
-
-| Katman | Kaynak | Repoda | Yenileme |
-|---|---|---|---|
-| Fiyat, XU100 | Yahoo Finance (yfinance) | `data/raw/*.parquet` | Sistem internetsiz çalışır: yerelde dosyası olmayan hisse "bilinmeyen hisse" sayılır, indirilmez. İndirmek için `BIST_ALLOW_DOWNLOAD=1` ortam değişkeniyle dosyayı silip aracı çağır |
-| Temel veriler | **KAP**: orijinal XBRL rakamları ve yayın zamanı | `data/fundamentals/*.parquet` (türetilmiş) | `kap.build_kap_index("<kapdata klasörü>")`. Ham KAP verisi (~2,5 GB JSONL) **repoda değil**, proje sahibinde |
-| Makro | EVDS (`evds3.tcmb.gov.tr/igmevdsms-dis/`), TCMB 1 hafta repo sayfası, FRED | `data/macro/*.parquet` | `macro.fetch_macro_snapshot()`; `.env` içinde `EVDS_API_KEY` gerekir |
-| Sermaye artırımı düzeltmeleri | KAP bildirimleri | `config/corporate_actions.csv` | Elle; yeni bir sıçrama bulunursa KAP oranıyla eklenir |
-| Haber | KAP bildirimleri (resmî, herkese açık): yayın zamanı, olay kategorisi, KAP numarası | `data/news/kap_news.parquet` (~55 bin olay, 98 hisse) | `news.build_news_index("<kapdata klasörü>")` |
-| Konuşma/video | Hocanın onayladığı videolar | — | ⏳ |
-
-- **`.env` hiçbir zaman commit edilmez** (`.gitignore`'da). İçinde tek satır olmalı: `EVDS_API_KEY=...`.
-- **Fintables'ı neden asıl kaynak yapmadık?** Fintables rakamları sonradan enflasyonla yeniden ifade ediyor. TUPRS 2026/Ç2 rakamları 1,0557 katsayısıyla, yani 10.09.2026 sonrası enflasyonla şişirilmiş, bu da look-ahead demek. KAP'taki orijinal rakamlar ise açıklandıkları gün bilinen değerler. Fintables sadece çapraz kontrol için kullanıldı: TUPRS'un Net Borç/FAVÖK oranı 11 dönemde birebir aynı çıktı.
-- **Fiyat verisi düzeltmeleri:**
-  - Yahoo 6 sermaye artırımını düzeltmemişti, en önemlisi **CCOLA**: 01.08.2024'teki %1000 bedelsiz artırım −%91'lik sahte bir düşüş gibi görünüyordu. Bedelsiz artırımlar KAP'taki oranla, bedelli artırımlar teorik bölünme sonrası fiyatla (1 TL nominal) düzeltiliyor.
-  - İşlem takvimi XU100'den değil, evrendeki hisselerin çoğunluğundan çıkarılıyor. Yahoo'nun XU100 serisinde 25 Aralık seansları eksik.
-
----
-
-## 6. MCP araçları
-
-| Araç | Ne döner | Final sorusu |
-|---|---|---|
-| `get_stock_history` | Fiyat özeti, dönem getirisi, son çubuklar, düzeltme uyarıları | — |
-| `get_index_history` | XU100 özeti | — |
-| `calculate_indicators` | Bir tarihteki indikatör değerleri ve durumları | 3 |
-| `detect_reversal_events` | Olay günü ve epizod sayısı, 5 günlük başarı/başarısızlık, 1/3/5/10 günlük dönüş gücü, tekli ve birleşik koşullar, eksik pencereler | 3 |
-| `find_support_resistance` | O tarihte bilinen seviyeler, dokunuş sayısı, güç | — |
-| `rank_sector_relative_strength` | Emsal getirileri, sektör medyanı, geride kalma farkı, sıralama | 1 |
-| `test_weekday_pattern` | Örneklem içi/dışı gerçekleşme, koşullu ve koşulsuz getiri, p-değerleri, maliyet sonrası getiri, karar etiketi | 2 |
-| `get_fundamental_metrics` | KAP'tan point-in-time çeyreklik metrikler, yayın zamanı, olay günü | 4 |
-| `calculate_fundamental_change` | Çeyreklik/yıllık değişim, **iyileşen çeyrek etiketi, açıklama sonrası anormal getiri (XU100 ve emsaller), grup karşılaştırması** | 4 |
-| `get_macro_context` | Kur, TÜFE, politika faizi, Fed; `ticker` verilirse **kur ile hisse ilişkisi** | 5 |
-| `get_news_events` | KAP bildirimleri: en yeni önce, olay kategorisi (CONTRACT_AWARD, INVESTMENT, M_AND_A, DIVIDEND, CREDIT_RATING, LITIGATION_REGULATION, …), kategori sayımları. Rutin idari bildirimler varsayılan olarak hariç. Bağlam kanıtıdır; fiyat yönü belirtmez, makro haber içermez | — |
-| `get_speech_features` | ⏳ Şimdilik `NOT_AVAILABLE` | — |
-| `run_backtest` | 4 maliyet senaryosu, Sharpe (politika faizine göre), maksimum düşüş, kazanma oranı, XU100 ve **politika faizi** farkı, **reel (TÜFE) getiri**, **walk-forward dilimleri**; `sector_catchup` için **isabet oranı, açığın kapanma oranı, yanlış pozitifler** | 1 |
-| `check_data_quality` | PASS / PASS_WITH_WARNINGS / INVESTIGATE / ANALYSIS_UNSAFE / HARD_BLOCK | hepsi |
-| `build_evidence_bundle` | Bir analizin gözlenen bağlamı (tüm çağrılar) ve kanıt seti (E1…); analiz sırasında harness canlı paketi döner | hepsi |
-
-`run_backtest` strateji tipleri:
-- `{"type": "technical_event", "tickers": [...], "event": "BB_LOWER_TOUCH", "condition": "RSI_LOCAL_LOW & VOLUME_HIGH", "hold": 5}`
-- `{"type": "sector_catchup", "sector": "Perakende" | "tickers": [...], "window": 20, "lag_threshold": -0.05, "hold": 10}`
-- `{"type": "weekday", "ticker": "THYAO", "pattern": "MON-,TUE-,WED- => THU+,FRI+"}`
-
-Örüntü sözdizimi: `"MON-,TUE-,WED- => THU+,FRI+"` (hafta günü), `"DDD => UU"` (ardışık gün) veya hazır adlar (`THREE_DOWN_TWO_UP`, `POST_LARGE_DOWN`, …).
-
-Koşullar (`detect_reversal_events(conditions=[...])` ve strateji `condition`) **yalnızca adla** verilir: `RSI_LOCAL_LOW`, `VOLUME_HIGH`, `KAMA_FLAT`, `SUPERTREND_BEARISH`, `BELOW_CLOUD`, `XU100_UP`, `XU100_DOWN`, `HIGH_VOL`, `LOW_VOL`; `&` ile birleştirilebilir. Serbest sorgu metni reddedilir (model keyfi ifade çalıştıramaz).
-
-**Araç açıklamaları** (`tools._describe`) izin verilen değerleri (olay adları, koşullar, desenler, strateji alanları, sektör grupları) koddaki sabitlerden üretir; elle güncellenmez. Toplam ~1.600 token. Bilinmeyen metrik, olay, koşul, strateji tipi veya eksik alan, izin verilen listeyi içeren bir hata döndürür.
-
----
-
-## 6a. Harness (doküman 17, 20–30)
-
-Model (ya da bir betik) analizi **yalnızca** `session.step(ad, argümanlar)` ile yürütür; `ad` bir MCP aracı ya da bir harness eylemidir. Harness adımın o durumda izinli olup olmadığına karar verir, çalıştırır, kaydeder ve yapılandırılmış bir sonuç döner. Reddedilen her adım bir kodla kayda geçer (deney metrikleri buradan çıkar).
-
-```python
-from bist_harness.harness import AnalysisSession
-s = AnalysisSession("Perakendede geride kalan hisse var mı?")
-s.step("advance")                                                   # START -> SELECT_UNIVERSE
-s.step("select_universe", {"sector": "Perakende"})
-s.observation()                                                     # durum, izinli araçlar/eylemler, kanıtlar, kapı
-...
-s.step("commit_evidence", {"call_id": "C3", "path": "windows.20d.peers[ticker=MAVI].lag_vs_sector_median"})
-s.step("conclude", {"action": "WATCH", "explanation": "MAVI ... (E1)"})
-```
-Tam örnek: `python scripts/demo_harness.py` (insan onayı terminalden; `--auto-review` ile etkileşimsiz).
-
-| Kural | Ne yapar | Ret kodu |
-|---|---|---|
-| Araç izinleri | Her adım sadece kendi araçlarını açar (`states.STATE_TOOLS`) | `TOOL_NOT_ALLOWED_IN_STATE` |
-| Zorunlu adımlar | START, SELECT_UNIVERSE, LOAD_MARKET_DATA, CHECK_DATA_QUALITY, BUILD_EVIDENCE, RISK_GATE, GENERATE_EXPLANATION, HUMAN_REVIEW, LOG_AND_CLOSE atlanamaz; diğerleri **gerekçeyle** atlanır | `MANDATORY_STATE_SKIP`, `REASON_REQUIRED` |
-| Çıkış koşulları | Evren seçilmeden, `check_data_quality` çalışmadan, kanıt girilmeden, sonuç ve insan onayı olmadan ilerlenmez | `EXIT_CONDITION_UNMET` |
-| Geri dönüş | BUILD_EVIDENCE…RUN_BACKTEST arasından analiz adımlarına dönülebilir; risk kapısından sonra dönülemez | `INVALID_TRANSITION` |
-| Tarih sınırı | Tarih argümanları yalnızca `YYYY-AA-GG` (başka biçim `BAD_ARGUMENTS`). 10.09.2026 sonrası tarihli çağrı **çalıştırılmaz**. Soruda sonrası bir tarih, ay ("Ekim 2026"), çeyrek ("2026/Q3") ya da yıl ("2027") geçerse kapı HARD_BLOCK olur; açıklamada geçerse reddedilir | `LOOKAHEAD_REQUEST` |
-| Kanıt | Model değeri yazmaz, **yolu** gösterir (`windows.20d.peers[ticker=MAVI].lag_vs_sector_median`, `quarters[period=2026/Q2].ebitda_margin_q`); değeri harness araç çıktısından okur. Etikette değerde olmayan sayı olamaz | `EVIDENCE_PATH_ERROR`, `EVIDENCE_LABEL_NUMBER` |
-| Açıklama | En az bir kanıt kimliği (E1…) anılmalı; her sayı ve tarih kanıt değerlerinde, kanıt çağrılarının girdilerinde ya da soruda olmalı (yuvarlama/kesme kabul, tam sayılar birebir, yüzde ↔ oran dönüşümü kabul, işaret kelimeyle verilebilir). Modelin türettiği sayı (15/24 → %62,5) reddedilir: hesabı araçlar yapar | `CONCLUSION_REJECTED` |
-| Eylem seti | 8 eylem (doküman 17); BUY/SELL vb. reddedilir | `ACTION_NOT_ALLOWED` |
-| Risk kapısı | Kanıtın geldiği çağrılar + evren hisseleri `quality.check_data_quality`'den geçer, look-ahead tüm çağrılarda taranır. HARD_BLOCK/ANALYSIS_UNSAFE → sadece ANALYSIS_UNSAFE; INVESTIGATE → aday etiketleri yasak | `GATE_FORBIDS` |
-| Aday etiketleri | `*_CANDIDATE` için kendi analiz aracından **ve** `run_backtest`'ten kanıt şart (ekip kararı 24.11) | `CANDIDATE_WITHOUT_SOURCE/BACKTEST` |
-| Güvenli başarısızlık | 3 reddedilmiş açıklamadan sonra harness sonucu INVESTIGATE (kapı güvensizse ANALYSIS_UNSAFE) yapar ve açıklamayı kanıt değerlerinden **kendisi** yazar | `FORCED_BY_HARNESS` |
-| İnsan onayı | ACCEPT / MODIFY (yeni eylemle) / REJECT + gerekçe; hiçbir sonuç emre dönüşmez | — |
-| Kayıt | `runs/harness.db` (SQLite): oturum, kod sürümü, veri özeti (hash), her adım, her çağrı ve çıktısı, kanıtlar, sonuç denemeleri, kapı raporu, insan kararı | — |
-| Bellek | Aynı hisselerin kapanmış geçmiş analizleri (insan kararı ve gerekçesiyle) evren seçilince gösterilir | — |
-| Replay | `replay_analysis(id)` tüm çağrıları yeniden çalıştırır, çıktıları ve kanıt değerlerini karşılaştırır → tekrarlanabilirlik oranı | — |
-
-`commit_evidence` hem BUILD_EVIDENCE'ta hem RUN_BACKTEST'te izinli: backtest sonuçları da kanıttır (doküman 25, E7) ve doküman sırasında BUILD_EVIDENCE'tan sonra gelir.
-
-**Deney anahtarları** (doküman 30): `HarnessConfig.preset("B"|"C"|"D"|"E")`. B = sadece araçlar (izin, sıra, eylem seti yok); C = + durumlar, araç izinleri, eylem seti; D = + kanıt, sayı denetimi, risk kapısı; E = + bellek ve insan onayı. A (araçsız ham LLM) harness dışında çalışır. `session.metrics()` her oturum için hatalı araç çağrısı oranı, ret kodları, desteklenmeyen sayı/tarih bulguları, sonuç denemeleri ve zorla düzeltme bilgisini verir.
-
-İnsan onayı komut satırından: `python -m bist_harness.harness.review --pending` (bekleyenler), `python -m bist_harness.harness.review <id>`.
-
----
-
-## 7. Metodoloji tanımları (ekip kararları)
-
-### Zaman ve dönem
 | Kavram | Tanım |
 |---|---|
-| Veri dönemi | 01.01.2024 – 10.09.2026; analiz tarihi `AS_OF` = 10.09.2026 |
-| Isınma verisi | 2023 verisi sadece indikatörlerin ilk değerleri için kullanılır |
-| İşlem takvimi | Evrendeki hisselerin en az yarısında işlem olan günler |
-
-### Teknik ve sektör
-| Kavram | Tanım |
-|---|---|
-| Geride kalma farkı | Hisse getirisi − sektör medyanı (medyana hisse dahil) |
-| Geride kalan | Fark ≤ −5 puan |
-| Güçlü sektör | Sektör medyanı > 0 **ve** ≥ XU100 |
-| Yetişme başarısı | Sonraki 5/10/20 günde diğer emsallerin medyanını geçmek; "gap closed" = fark tamamen kapandı |
-| Olay sayımı | Epizod: önceki 5 işlem gününde aynı olay yoksa yeni epizod. Gün ve epizod sayısı birlikte raporlanır |
+| Geride kalma | Hisse getirisi − sektör medyanı ≤ −5 puan |
+| Güçlü sektör | Sektör medyanı > 0 ve ≥ XU100 getirisi |
+| Olay sayımı | Önceki 5 işlem gününde aynı olay yoksa yeni epizod; gün ve epizod sayısı birlikte raporlanır |
 | Dönüş başarısı | 5 işlem günü sonra fiyatın beklenen yönde olması |
-| Sektör adı | `config/universe.csv`'deki grup adı (`Bankacilik`), doküman sektör etiketi (`sector`: `Banking`, `Retail Trade`), Türkçesi (`sector_tr`: `Çimento`, `Havayolu`) veya üye hisse kodu (`AKBNK`) kabul edilir; birden fazla gruba uyan ad (`Kimya`) hata verir ve seçenekleri listeler |
-| Eksik bar | Sektör sıralamasında pencere başında veya sonunda kapanışı olmayan hisse (ör. OTKAR 19.08.2024) o pencereden çıkarılır, `MISSING_BAR` uyarısı verilir |
-| Hafta günü testi | Binom testi ve Welch t-testi, Bonferroni düzeltmesi; sonuç günleri dönem sınırını aşamaz. Koşul günlerinin hepsi sonuç günlerinden önce olmalı (`WED- => TUE+` reddedilir, yoksa backtest geleceği kullanır) |
-| Örneklem içi/dışı | İki dönem tek bir gün bile paylaşamaz. Sadece örneklem dışı başlangıcı verilirse örneklem içi bir gün öncesinde biter |
-| Backtest | Sinyal t kapanışında → giriş t+1 açılışında → çıkış t+hold kapanışında; aynı hissede aynı anda tek pozisyon. Günlük getiriler BIST işlem takvimiyle hesaplanır (XU100'de eksik 25 Aralık seansları dahil) |
-| Maliyet (yön başına) | zero %0 · optimistic %0,05+%0,05 · **base %0,10 + %0,05 kayma** · pessimistic %0,20+%0,10 |
-| Risksiz faiz ve reel getiri | Sharpe = politika faizinin (TCMB 1 hafta repo, yürürlük tarihine göre) üzerindeki getiri / oynaklık. Her sonuçta `excess_vs_policy_rate` (parayı faizde tutmaya göre) ve `real_return` (TÜFE'ye göre). Enflasyon: dönem sonunda **yayımlanmış** son TÜFE / dönem başında yayımlanmış son TÜFE. Stratejinin pozisyonsuz günleri 0 kazanır (nakit faize konmaz) |
-| Walk-forward | `run_backtest(walk_forward_folds=3)`: aynı kural ardışık, çakışmayan 3 dönemde. Kural hiçbir dönemde ayarlanmadığı için her dilim örneklem dışıdır; ölçülen şey istikrar. Dilim başına 20 işlem gününden az varsa atlanır (`SKIPPED`). Sinyaller bir kez üretilir (geçmişe dayalı oldukları için dilim dilim üretmekle aynı) |
-| İleri getiri penceresi | Olay, yetişme ve bilanço tepkisi analizlerinde pencere `end`'de kapanır; `end` sonrasındaki fiyat hiç kullanılmaz, aşan pencere "tamamlanmamış" sayılır (ekip kararı 24.11.2026). Backtest ile aynı kural |
-
-### Temel veri
-| Kavram | Tanım |
-|---|---|
-| Olay günü | Rapor 18:00'den önce yayımlandıysa o işlem günü, sonra yayımlandıysa ertesi işlem günü |
-| Açıklama sonrası getiri | Baz: yayından önceki son kapanış. h günlük getiri: olay günü + h − 1 kapanışı. Kesimi aşarsa eksik sayılır |
+| Örneklem içi ve dışı | İki dönem tek bir gün bile paylaşmaz |
+| Backtest | Sinyal t kapanışında, giriş t+1 açılışında, çıkış t+hold kapanışında; hissede aynı anda tek pozisyon |
+| Maliyet (yön başına) | sıfır · iyimser %0,05 + %0,05 · **baz %0,10 komisyon + %0,05 kayma** · kötümser %0,20 + %0,10 |
+| Sharpe ve reel getiri | Politika faizinin üzerindeki getiri / oynaklık; reel getiri, yayımlanmış TÜFE ile |
+| İleri getiri penceresi | Dönem sonunda kapanır; aşan pencere "tamamlanmamış" sayılır ve istatistiğe girmez |
 | FAVÖK | Brüt kâr − genel yönetim − pazarlama − Ar-Ge + amortisman |
-| Son 12 ay (TTM) | Cari YTD + k × önceki yıl yıllık − önceki yılın aynı dönem YTD'si. k = TMS 29 katsayısı, raporların kendisinden çıkarılıyor |
-| Yıllık büyüme | Aynı rapordaki önceki dönem karşılaştırmasına göre (aynı satın alma gücü, yani reel) |
-| Şirket türü | Mevduat kalemi varsa BANK, teknik bölüm dengesi varsa INSURANCE, yoksa INDUSTRIAL. Bankaya sanayi oranı uygulanmaz. Holding, GYO ve aracı kurum (`config.NON_STANDARD_COMPANY_TYPES`, universe.csv'deki sektörden) `company_type` = HOLDING / REIT / BROKER alır: oranlar gösterilir, iyileşen çeyrek etiketi gerekçesiyle UNDETERMINED olur (ekip kararı 24.11.2026) |
-| Metrik değişimi | Oran ve büyüme oranları: fark (%10 → %20 = +10 puan). TL tutarları: yüzde değişim, sadece pozitif tabanda; TMS 29 altında her rapor kendi satın alma gücünde olduğundan reel değildir, reel büyüme için `*_growth_yoy` kullanılır |
-| İyileşen çeyrek | **Sanayi:** FAVÖK marjı yıllık ↑ ve Net Borç/FAVÖK çeyreklik ↓ (±0,05 tolerans). **Banka:** ROE yıllık ↑ ve beklenen zarar karşılığı/krediler çeyreklik ↑ değil (±0,1 puan tolerans). **Sigorta:** teknik marj yıllık ↑ ve ROE çeyreklik ↓ değil. Veri eksikse veya son 12 ay FAVÖK'ü ≤ 0 ise UNDETERMINED |
-
-### Kalite kapısı ([quality.py](bist_harness/quality.py))
-| Seviye | Ne zaman |
-|---|---|
-| HARD_BLOCK | 10.09.2026 sonrası tarih; bilinmeyen hisse veya fiyat yok; sıfır/negatif fiyat; açıklanamayan >%25 sıçrama; as_of sonrası bilanço; fiyat-bilanço dönem uyumsuzluğu |
-| ANALYSIS_UNSAFE | Temel veri sorusunda bilanço yok; dönem veriyle kapsanmıyor; işlem günlerinin >%5'i eksik |
-| INVESTIGATE | **Ana** istatistikte <5 gözlem (tüm olaylar, örneklem içi, işlem sayısı) |
-| PASS_WITH_WARNINGS | 5–9 gözlem; koşul alt grupları veya örneklem dışında az gözlem; tek bir gözlem ortalamayı belirliyor; eksik pencere; ±%10 limit üstü hareket; sermaye artırımı düzeltmesi; eski bilanço; makro boşluk |
-
-Eşikler `quality.THRESHOLDS`, seviyeler `quality.SEVERITY` içinde.
+| İyileşen çeyrek | Sanayi: FAVÖK marjı yıllık ↑ ve Net Borç/FAVÖK çeyreklik ↓. Banka: ROE yıllık ↑ ve beklenen zarar karşılığı/krediler çeyreklik ↑ değil. Sigorta: teknik marj yıllık ↑ ve ROE çeyreklik ↓ değil. Veri eksikse UNDETERMINED |
+| Kalite kapısı | HARD_BLOCK: AS_OF sonrası tarih, bilinmeyen hisse, açıklanamayan sıçrama. ANALYSIS_UNSAFE: veri kapsamıyor. INVESTIGATE: ana istatistikte 5'ten az gözlem. PASS_WITH_WARNINGS: 5–9 gözlem, eksik pencere, düzeltme ve benzeri |
 
 ---
 
-## 8. Bilinen sınırlamalar
+## 13. Sınırlamalar
 
-- **Çeyreklik FAVÖK marjı (Ç2–Ç4):** Fintables'tan 0,1–1 puan sapabilir. KAP'ta amortisman sadece kümülatif veriliyor, TMS 29 döneminde çeyreklik değer farklı birimdeki iki raporun farkından türetiliyor.
-- **Konsolide olmayan rapor önce yayımlanabiliyor:** Bazı bankalarda konsolide olmayan rapor konsolideden 19 güne kadar önce çıkıyor (ALBRK, VAKBN). Olay günü bilerek konsolide raporun yayınına göre alınıyor: konsolide olmayan raporun tarihiyle konsolide rakamları eşleştirmek, o gün henüz bilinmeyen rakamları kullanmak olurdu. Bedeli: fiyat tepkisinin bir kısmı ölçüm penceresinden önce gerçekleşmiş olabilir.
-- **Ç4 büyüme oranları yıllıktır:** Ç4 raporlarında 3 aylık sütun yok, bu yüzden Ç4 satırındaki `*_growth_yoy` tüm yıl / önceki tüm yıl (`growth_basis = YEAR_TO_DATE`); diğer çeyrekler çeyrek / geçen yılın aynı çeyreği (`QUARTER`). Farklı tanımlı satırlar arasında değişim hesaplanmaz.
-- **TÜFE yayın tarihleri:** "Ertesi ayın 3'ü" kuralıyla yaklaşık olarak belirleniyor.
-- **Piyasa değeri bazlı oranlar (F/K, PD/DD):** Bedelsiz artırım olan şirketlerde yanıltıcı olabilir, ikincil metrik olarak kullanılmalı.
-- **Örneklem büyüklüğü:** 2,7 yıllık veri, bazı koşullu analizlerde küçük örneklem demek. Araçlar bunu uyarı olarak raporluyor.
-- **Kaynak şartları:** Yahoo Finance verisi eğitim amacıyla, kaynağın kullanım şartlarına tabi olarak kullanılıyor. Repo gizli.
-
----
-
-## 9. Geliştirici notları
-
-- **Dosya kodlaması:** Python dosyaları UTF-8 (BOM'suz). Windows PowerShell 5.1'de `Get-Content`/`Set-Content` ile dosya düzenleme Türkçe karakterleri bozar. Bu projede bir kez `fundamentals.py`'deki "Cari Dönem" etiketleri bozuldu ve tüm metrikler boş geldi. Düzenlemeyi editörde ya da Python ile yap.
-- **MCP:** `mcp` 2.x kullanılıyor. `FastMCP` değil `from mcp.server.mcpserver import MCPServer`; araç şeması `tool.input_schema`.
-- **Önbellek:** `fundamentals.get_fundamental_metrics` sonuçları süreç içinde önbelleğe alınıyor. KAP indeksini yeniden kurarsan süreci yeniden başlat.
-- **Sabitler:** Hisse evreni ve sektör grupları `config/universe.csv`'de. Yeni emsal eklemek için satır ekle ve fiyatını `BIST_ALLOW_DOWNLOAD=1` ile bir kez indir; temel veri için KAP indeksinin de yeniden kurulması gerekir.
-- **Testler:** Ağ gerektirmez; bilinmeyen hisse de internete gitmeden reddedilir.
-
----
-
-## 10. Sıradaki işler
-
-0. **Ekip kararları (24.11.2026):** ileri getiri `end`'de kapanır ✅, politika faizi + reel getiri ✅, walk-forward ✅, holding/GYO/aracı kurum UNDETERMINED ✅ (bkz. 7. bölüm). Haber kaynağı KAP bildirimleri ✅ (ham KAP verisinde ~50 bin bildirim var; finansal rapor dışındakiler de dahil).
-1. **Harness ([4b]):** ✅ bkz. 6a. Model bağlantısı 5. adımda `session.step` / `session.observation` üzerinden yapılacak.
-2. **Haber ve konuşma:** `get_news_events` KAP bildirimlerine bağlandı ✅. Varyant E = D + **haber risk vetosu** ✅ (ekip kararı 25.11.2026): sinyal gününün kapanışına kadarki son 5 seansta hissenin kendi KAP bildirimlerinde dava/düzenleme, faaliyet durması veya söylentiye cevap varsa sinyal elenir; sadece veto, yön tahmini yok. Kalan: video listesi.
-3. **Strateji varyantları A–E** ve aynı backtest metrikleriyle karşılaştırılması.
-4. **Model (5. adım):**
-   - Temel model seçimi (1–8 milyar parametre; Qwen ailesi düşünülüyor).
-   - İnce ayar verisi araçların gerçek çıktılarıyla üretilecek: dört senaryo, güvenlik ve red örnekleri, farklı hisse ve tarihler.
-   - QLoRA eğitimi, GGUF'a çevirme, Ollama'da çalıştırma.
-   - Not: Python 3.14 ile eğitim kütüphaneleri uyumsuz olabilir, eğitim ayrı bir ortamda (örneğin Python 3.11 veya Colab) yapılabilir.
-5. **Değerlendirme:** A–E harness deneyleri; sayısal halüsinasyon, hatalı araç çağrısı, kanıtsız sonuç ve tekrarlanabilirlik metriklerinin otomatik ölçümü; temel model ile ince ayarlı modelin karşılaştırması; raporlar ve canlı demo.
+- **Konuşma katmanı yok:** onaylı video transkripti yüklenmediği için `get_speech_features` boş döner. Varyant E yalnızca KAP haber vetosunu kullanır.
+- **Haber kaynağı yalnızca şirket bildirimleridir.** Makro ve jeopolitik haberler kapsamda değildir. Bir bildirim şirketin kendi açıklamasıdır, doğrulanmış bilgi değildir.
+- **Örneklem küçük:** 2,7 yıllık veri bazı koşullu analizlerde az gözlem demek. Araçlar bunu uyarı ve kapı seviyesiyle bildirir.
+- **TMS 29 döneminde çeyreklik FAVÖK** kümülatif rakamlardan türetilir ve farklı kaynaklardan 0,1–1 puan sapabilir. TÜFE yayın tarihleri "ertesi ayın 3'ü" kuralıyla yaklaşık olarak alınır.
+- **Model:** işlem kuralı içermeyen soru tiplerinde (tavsiye, makro, haber) eylem seçimi diğer tiplere göre zayıftır (bkz. 8. bölüm). Ollama ayrı LoRA adaptörü yüklemediği için yerelde birleştirilmiş model kullanılır; teslim edilen ise yalnızca adaptördür.
+- **Kaynak şartları:** Yahoo Finance verisi eğitim amacıyla, kaynağın kullanım şartlarına tabi olarak kullanılmıştır.

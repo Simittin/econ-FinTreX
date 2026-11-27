@@ -11,7 +11,9 @@ Qwen2.5-7B-Instruct, harness turlarıyla QLoRA yöntemiyle bir kez AWS'deki bir 
 
 Veri [scripts/build_finetune_data.py](../scripts/build_finetune_data.py) ile üretilir. `train.jsonl` ve `valid.jsonl` dosyalarındaki her satır bir harness turudur: modelin o turda aldığı mesajın birebir aynısı ve usta ajanın çağrısı.
 
-> **Deneme turu:** İlk çalıştırma pilot veriyle (`runs/ft_pilot`, yaklaşık 1.200 örnek) yapılır. Amaç kalite değil, zincirin her halkasının çalıştığını görmektir: eğitim, GGUF, Ollama ve harness. Bu betikler henüz bir GPU'da çalıştırılmadı. İlk AWS çalıştırması aynı zamanda onların testidir.
+> **Yapılan eğitimler:**
+> - Pilot: Kaggle T4'te 1.165 örnekle. Doğrulama turlarında 40 çağrının 31'i birebir aynı.
+> - Tam eğitim: AWS g6.2xlarge'da (NVIDIA L4) 8.494 örnekle, 5,6 saat. Doğrulama turlarında 40 çağrının 40'ında doğru fonksiyon, 38'inde birebir aynı çağrı; doğrulama kaybı 0,002.
 
 ---
 
@@ -120,5 +122,5 @@ RTX 4050'nin 6 GB belleğine 7B Q4_K_M modeli 8k bağlamla sınırda sığar. S�
 | Öğrenme | lr 2e-4, cosine, warmup %3, batch 1 × gradient accumulation 8 | Ekip planı |
 | Dizi uzunluğu | 8192 | Harness 8k bağlamla çalışır. Daha uzun örnekler atılır, sayıları `tokens.json`'da görünür |
 | Kayıp | Yalnızca assistant cevabı (çağrının kendisi) | Model kuralları ve gözlemi ezberlemez, doğru çağrıyı öğrenir |
-| `--keep-advance` | 1,0 (pilot) | Tam veride düz `advance` turlarını seyreltmek için. Hatadan dönme turları hiç atılmaz |
+| `--keep-advance` | 1,0 | Düz `advance` turlarını seyreltme seçeneği; kullanılmadı, çünkü "ne zaman durmalı" kararı bu turlardan öğreniliyor. Hatadan dönme turları hiç atılmaz |
 | GGUF | Q4_K_M | `qwen2.5:7b` ile aynı sıkıştırma. Karşılaştırmadaki fark yalnızca ince ayardan gelmeli |
