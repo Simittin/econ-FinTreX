@@ -174,18 +174,34 @@ Deney yapılandırmaları (`HarnessConfig.preset`): **B** yalnızca araçlar, **
 | Birebir aynı çağrı | 31/40 | 38/40 |
 | Doğrulama kaybı | 0,021 | 0,002 |
 
-**Test seti** (eğitimde hiç kullanılmamış 25 soru, model harness'ı baştan sona kendisi yürütür; [training/eval_models.py](training/eval_models.py)):
+**Test seti:** eğitimde hiç kullanılmamış 25 soru, 9 soru tipinin hepsinden. Model harness'ı baştan sona kendisi yürütür; doğru cevap, usta ajanın aynı sorudaki sonucudur ([training/eval_models.py](training/eval_models.py)).
 
-| `fintrex-qwen:7b` | Sonuç |
-|---|---|
-| Usta ajanla aynı eylem | 18/25 |
-| Dönemi doğru okuma | 22/22 |
-| Tuzak soruda `ANALYSIS_UNSAFE` | 3/3 |
-| Aday etiketleri (2 teknik dönüş, 1 yetişme) | 3/3 |
-| Harness'ın zorladığı sonuç | 0 |
-| Geçersiz adımsız soru | 24/25 |
+| | Temel `qwen2.5:7b` | İnce ayarlı `fintrex-qwen:7b` |
+|---|---|---|
+| Usta ajanla aynı eylem | 9/25 (%36) | **18/25 (%72)** |
+| Dönemi doğru okuma | 17/22 | **22/22** |
+| Tuzak soruda `ANALYSIS_UNSAFE` | 3/3 | 3/3 |
+| Aday etiketleri (2 teknik dönüş, 1 yetişme) | 0/3 | **3/3** |
+| Beklenen araçları çağırma | 20/25 | **24/25** |
+| Harness'ın zorladığı sonuç | 11/25 | **1/25** |
+| Geçersiz adım (toplam) | 42 | **3** |
+| Ortalama tur / süre | 28,7 tur / 128 sn | **21,4 tur / 75 sn** |
 
-Hataların çoğu işlem kuralı içermeyen sorularda (tavsiye, makro, haber) toplanıyor. Bu sorularda backtest yalnızca referans amaçlıdır ve beklenen eylem `WATCH` ya da `INVESTIGATE` iken model `REJECT_SIGNAL` seçiyor.
+Soru tiplerine göre doğru eylem:
+
+| Tip | Temel | İnce ayarlı |
+|---|---|---|
+| Teknik dönüş | 0/5 | **5/5** |
+| Yetişme | 0/3 | **3/3** |
+| Temel veri | 2/3 | **3/3** |
+| Evren | 0/2 | **2/2** |
+| Hafta günü | 0/2 | 1/2 |
+| Cevaplanamayan | 3/3 | 3/3 |
+| Haber | **2/3** | 1/3 |
+| Makro | **2/2** | 0/2 |
+| Tavsiye | 0/2 | 0/2 |
+
+İnce ayar, bir işlem kuralını sınayan sorularda (dönüş, yetişme, temel veri, evren) belirgin bir iyileşme sağladı. İşlem kuralı içermeyen sorularda (makro, haber, tavsiye) backtest yalnızca referans amaçlıdır ve beklenen eylem `WATCH` ya da `INVESTIGATE`'tir. İnce ayarlı model bu sorularda backtest sonucuna fazla ağırlık verip `REJECT_SIGNAL` seçiyor ve temel modelden geride kalıyor.
 
 ---
 
@@ -298,5 +314,5 @@ mcp_server.py          MCP sunucusu
 - **Haber kaynağı yalnızca şirket bildirimleridir.** Makro ve jeopolitik haberler kapsamda değildir. Bir bildirim şirketin kendi açıklamasıdır, doğrulanmış bilgi değildir.
 - **Örneklem küçük:** 2,7 yıllık veri bazı koşullu analizlerde az gözlem demek. Araçlar bunu uyarı ve kapı seviyesiyle bildirir.
 - **TMS 29 döneminde çeyreklik FAVÖK** kümülatif rakamlardan türetilir ve farklı kaynaklardan 0,1–1 puan sapabilir. TÜFE yayın tarihleri "ertesi ayın 3'ü" kuralıyla yaklaşık olarak alınır.
-- **Model:** işlem kuralı içermeyen soru tiplerinde (tavsiye, makro, haber) eylem seçimi diğer tiplere göre zayıftır (bkz. 8. bölüm). Ollama ayrı LoRA adaptörü yüklemediği için yerelde birleştirilmiş model kullanılır; teslim edilen ise yalnızca adaptördür.
+- **Model:** işlem kuralı içermeyen soru tiplerinde (tavsiye, makro, haber) eylem seçimi zayıftır; makro ve haber sorularında temel modelin gerisindedir (bkz. 8. bölüm). Bu tipler eğitim verisinin yalnızca %18'iydi. Ollama ayrı LoRA adaptörü yüklemediği için yerelde birleştirilmiş model kullanılır; teslim edilen ise yalnızca adaptördür.
 - **Kaynak şartları:** Yahoo Finance verisi eğitim amacıyla, kaynağın kullanım şartlarına tabi olarak kullanılmıştır.
