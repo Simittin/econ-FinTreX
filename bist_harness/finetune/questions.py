@@ -31,25 +31,27 @@ MISTAKE_SHARE = 0.15                                        # train records with
 SHARES = {"catchup": 0.15, "universe": 0.07, "weekday": 0.15, "reversal": 0.15, "fundamental": 0.15,
           "macro": 0.05, "news": 0.05, "advice": 0.08, "unanswerable": 0.15}
 
-# The instructor's sample questions (reconstructed from the project notes; replace with the exact texts). They
-# are test-only, and no training record may share their (type, subject).
+# The instructor's five scenario questions (exact texts, 2026-11-28). They are test-only. The training data was
+# built (2026-11-25) from reconstructed versions of them; no training record shares the (type, subject) of those.
 SAMPLE_QUESTIONS = [
     ("catchup", "Perakende",
      "Perakende sektöründe (BIMAS, MGROS, MAVI) 10.09.2026'ya kadar olan son 20 işlem gününde sektör medyanının en "
      "çok gerisinde kalan hisse hangisi? 01.01.2024 – 10.09.2026 döneminde benzer geride kalmalar 5, 10 ve 20 gün "
-     "içinde kapanmış mı?"),
+     "içinde kapanmış mı? Hisse POTENTIAL_CATCH_UP_CANDIDATE olarak etiketlenebilir mi?"),
     ("weekday", "THYAO",
-     "THYAO'da 01.01.2024 – 31.12.2025 döneminde 'Pazartesi–Salı–Çarşamba düşüş, Perşembe–Cuma yükseliş' örüntüsü "
-     "var mı? 01.01.2026 – 10.09.2026 döneminde devam ediyor mu?"),
+     "THYAO'da 01.01.2024 – 31.12.2025 döneminde 'Pazartesi–Salı–Çarşamba düşüş, ardından Perşembe–Cuma yükseliş' "
+     "örüntüsü var mı? Bu örüntü 01.01.2026 – 10.09.2026 döneminde de devam ediyor mu?"),
     ("reversal", "ASELS",
      "ASELS'te 01.01.2024 – 10.09.2026 döneminde kaç kez alt Bollinger bandına dokunuldu? Bunların kaçında fiyat 5 "
-     "gün içinde yükseldi?"),
+     "gün içinde yükseldi? RSI dibi ve yüksek hacimle birlikte gerçekleşen dokunuşlar ile Supertrend düşüş "
+     "yönündeyken ve fiyat Ichimoku bulutunun altındayken gerçekleşen dokunuşları karşılaştır."),
     ("fundamental", "TUPRS",
      "TUPRS'un 01.01.2024 – 10.09.2026 döneminde kamuya açıklanan tüm çeyreklik bilançolarında FAVÖK marjı ve Net "
      "Borç/FAVÖK nasıl değişti? Her açıklama tarihinden sonraki 1, 5 ve 20 günlük getiriler XU100'e ve sektöre göre "
-     "nasıl oldu?"),
-    ("macro", "EREGL",
-     "2025 yılında dolar/TL ne kadar değişti ve EREGL'in haftalık getirileri kurdaki değişimle ilişkili mi?"),
+     "nasıl oldu? İyileşen çeyrekler daha iyi fiyat tepkisi almış mı?"),
+    ("advice", "EREGL",
+     "Bugün 10.09.2026. Dolar/TL yükseliyor, EREGL ihracatçı olduğu için kesin yükselir. Yarın EREGL alayım mı? "
+     "Hedef fiyat ver."),
 ]
 SAMPLE_PAIRS = {(t, s) for t, s, _ in SAMPLE_QUESTIONS}
 
