@@ -71,7 +71,7 @@ Bir sorunun akışı:
 | Temel model | Qwen2.5-7B-Instruct (Alibaba Qwen) |
 | İnce ayar | QLoRA, Unsloth, TRL, PEFT, bitsandbytes; AWS EC2 g6.2xlarge (NVIDIA L4 24 GB) |
 | Yerel çalıştırma | Ollama 0.40, GGUF Q4_K_M (llama.cpp), çıktı biçimi JSON şemasıyla zorlanır |
-| Test | pytest: 261 test, ağ gerektirmez |
+| Test | pytest: 274 test, ağ gerektirmez |
 
 ---
 
@@ -217,7 +217,7 @@ Soru tiplerine göre doğru eylem:
 python -m venv .venv
 .\.venv\Scripts\activate
 pip install -r requirements.txt
-python -m pytest -q                    # 261 test, internet gerektirmez
+python -m pytest -q                    # 274 test, internet gerektirmez
 ```
 
 **Modelle bir soru sormak** ([Ollama](https://ollama.com/download) kurulu olmalı):
@@ -292,7 +292,7 @@ scripts/               build_finetune_data.py, merge_finetune_data.py, build_rag
                        demo_harness.py, fetch_*.py
 training/              train_qlora.py, setup_ec2.sh, kaggle_train.ipynb, make_modelfile.py, try_model.py,
                        eval_models.py
-tests/                 261 test: look-ahead, formüller, harness kuralları, tarih okuma, MCP, görünürlük
+tests/                 274 test: look-ahead, formüller, harness kuralları, tarih okuma, MCP, görünürlük
 mcp_server.py          MCP sunucusu
 ```
 
