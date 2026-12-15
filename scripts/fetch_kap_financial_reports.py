@@ -5,8 +5,8 @@ not in kapscrapper/companies.txt. Only financial-report pages are fetched (no at
 records have the same layout as the rest of the KAP dump and are picked up by bist_harness.kap.
 
 Run with the scraper's own virtual environment:
-    C:\\Users\\Melih\\Desktop\\kapscrapper\\.venv\\Scripts\\python.exe scripts/fetch_kap_financial_reports.py ^
-        --scraper C:\\Users\\Melih\\Desktop\\kapscrapper --out C:\\Users\\Melih\\Desktop\\kapdata\\koza_fr.jsonl ^
+    <kapscrapper>\\.venv\\Scripts\\python.exe scripts/fetch_kap_financial_reports.py ^
+        --scraper <kapscrapper> --out <kapdata>\\koza_fr.jsonl ^
         --start 01.12.2022 --end 19.10.2026 TRALT TRMET TRENJ KOZAL KOZAA IPEKE
 """
 import argparse

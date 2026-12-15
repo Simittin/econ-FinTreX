@@ -44,6 +44,11 @@ UNSAFE_SKIPPABLE = {"LOAD_MARKET_DATA", "CHECK_DATA_QUALITY", "BUILD_EVIDENCE", 
 DATE_PARAMS = {"start", "end", "date", "in_sample_start", "in_sample_end", "out_sample_start", "out_sample_end"}
 _ISO_DAY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
+# When the question asks for an analysis that was not run (session.unmet_capabilities), the only acceptable
+# conclusions are these: any other label would judge a signal that was never tested, which misleads more than
+# saying that the analysis was not done.
+NOT_ANALYSED_ACTIONS = ("INVESTIGATE", "ANALYSIS_UNSAFE")
+
 
 def _without_as_of(obj):
     """Copy of a tool output without its "as_of" stamps (the data cut-off, the same on every output)."""
@@ -172,6 +177,70 @@ class AnalysisSession:
         only be ANALYSIS_UNSAFE, so analysis, evidence and backtest states may be skipped (with a reason)."""
         return any(i["severity"] in ("HARD_BLOCK", "ANALYSIS_UNSAFE") for i in self.issues)
 
+    def question_events(self) -> set[str]:
+        """The event families the question names (events.EVENT_TERMS, every family); empty when it names none.
+        The analysis of such a question is an analysis of one of those events."""
+        from ..events import EVENT_TERMS, UNDIRECTED_TERMS
+        q = self.question
+        out = {name for name, pattern in EVENT_TERMS.items() if re.search(pattern, q, re.IGNORECASE)}
+        for pattern, events in UNDIRECTED_TERMS.items():
+            if re.search(pattern, q, re.IGNORECASE) and not out & events:
+                out |= events
+        return out
+
+    def _event_off_question(self, name: str, args: dict) -> str | None:
+        """Refusal of an event analysis of another event than the one the question names. Observed: a question
+        naming one event family was analysed with another family (including one with the opposite direction),
+        and the answer described an event the question did not ask about."""
+        if not self.cfg.enforce_states:
+            return None
+        if name == "detect_reversal_events":
+            event = args.get("event") or "BB_LOWER_TOUCH"
+        elif name == "run_backtest" and isinstance(args.get("strategy"), dict) \
+                and args["strategy"].get("type") == "technical_event":
+            event = args["strategy"].get("event")
+        else:
+            return None
+        named = self.question_events()
+        if not named or event in named:
+            return None
+        return (f"the question names the event {sorted(named)}, but the call analyses {event}: analyse the event "
+                f"the question asks about (event={sorted(named)[0] if len(named) == 1 else sorted(named)}); "
+                "describe extra requirements with `conditions` (e.g. RSI_BELOW_30)")
+
+    def candidate_edge_problems(self) -> list[str]:
+        """Why no *_CANDIDATE label is supported by the analysis outputs (empty = a candidate may be given).
+        A candidate claims an edge, so the outputs must show one (a success rate means something only against the
+        base rate): some analysed group of the event analysis (ALL or a requested
+        condition) succeeds more often than the unconditional base rate of the same horizon, significantly (exact
+        binomial test, p < config.CANDIDATE_MAX_P_VALUE). Buy-and-hold is shown in decision_context but is no gate:
+        an event strategy is invested a fraction of the time, so its total return against a fully invested
+        buy-and-hold measures market exposure, not the signal (the base rate compares like with like)."""
+        out = []
+        rev = [c for c in self.calls.values() if c["tool"] == "detect_reversal_events" and c["status"] == "ok"]
+        if rev:
+            groups = (rev[-1]["output"].get("conditions") or {}).items()
+            ok = [n for n, g in groups if g.get("success_rate_5d") is not None and g.get("base_rate_5d") is not None
+                  and g["success_rate_5d"] > g["base_rate_5d"] and g.get("binom_p_value_5d") is not None
+                  and g["binom_p_value_5d"] < config.CANDIDATE_MAX_P_VALUE]
+            if not ok:
+                out.append(f"no analysed group beats the base rate significantly (binomial p < "
+                           f"{config.CANDIDATE_MAX_P_VALUE})")
+        return out
+
+    def unmet_capabilities(self) -> list[str]:
+        """Analyses the question asks for that were not run, as messages: the question names an event family
+        (question_events) and no successful event analysis of any of those families was made."""
+        named = self.question_events()
+        if not named:
+            return []
+        done = {c["args"].get("event") or "BB_LOWER_TOUCH" for c in self.calls.values()
+                if c["tool"] == "detect_reversal_events" and c["status"] == "ok"}
+        if done & named:
+            return []
+        return [f"the question asks about {sorted(named)} and no event analysis of it was run "
+                f"(detect_reversal_events with one of these events)"]
+
     def legal_actions(self) -> list[str]:
         """Actions that the deterministic rules can accept now: the gate's allowed set, and a candidate label
         only with committed evidence from its own analysis tool and from run_backtest. Offering only these
@@ -183,6 +252,10 @@ class AnalysisSession:
             return ["ANALYSIS_UNSAFE"]
         if self.gate:
             acts = [a for a in acts if a in GATE_ALLOWED[self.gate]]
+        if self.unmet_capabilities():
+            acts = [a for a in acts if a in NOT_ANALYSED_ACTIONS]
+        if self.candidate_edge_problems():
+            acts = [a for a in acts if a not in CANDIDATES]
         used = {e["tool"] for e in self.evidence.values()}
         contradicted = self.contradictions()["blocking"]
         return [a for a in acts if a not in CANDIDATES
@@ -469,6 +542,9 @@ class AnalysisSession:
         bad_dates = _bad_date_args(args)
         if bad_dates:
             return self._result(False, "BAD_ARGUMENTS", f"dates must be YYYY-MM-DD: {bad_dates}", "tool", name, args)
+        off_event = self._event_off_question(name, args)
+        if off_event:
+            return self._result(False, "BAD_ARGUMENTS", off_event, "tool", name, args)
         future = [d for d in E._dates_in(dumps(args)) if d > self.analysis_date]
         if future:
             return self._result(False, "LOOKAHEAD_REQUEST",
@@ -488,9 +564,13 @@ class AnalysisSession:
             for p in inject:
                 if p in params and args.get(p) is None and (p != "out_sample_end" or args.get("out_sample_start")):
                     args[p] = self.analysis_date
-            # ... and a missing start to the start of the period the QUESTION names (not the tool's own default)
-            if "start" in params and args.get("start") is None and self.question_start:
-                args["start"] = self.question_start
+            # ... and a missing start to the start of the period the QUESTION names (not the tool's own default);
+            # without such a date (a year: '2025 yılında' is no date the harness reads, the model writes it as the
+            # period) to the start of the selected period. Observed: get_macro_context(end=2025-12-31) ran from the
+            # tools' default 2024-01-01 and reported two years as '2025'. With no start anywhere the period starts
+            # at ANALYSIS_START, the tools' own default, so other questions are unchanged.
+            if "start" in params and args.get("start") is None:
+                args["start"] = self.question_start or self.period["start"]
         t0 = time.time()
         if name in SESSION_TOOLS:
             output = {"tool": name, "inputs": args, "as_of": config.AS_OF, **self.bundle(), "warnings": []}
@@ -990,6 +1070,12 @@ class AnalysisSession:
                                           lambda t: E.number_supported(t, nums)
                                           or (t.isdigit() and int(t) in days), self._evidence_notes())
             problems += E.check_entities(explanation or "", set(load_universe()["ticker"]), self._entity_support())
+            problems += E.check_labels(explanation or "", self.evidence)
+            for msg in self.unmet_capabilities():
+                if action in ACTIONS and action not in NOT_ANALYSED_ACTIONS:
+                    problems.append(f"UNSUPPORTED_ANALYSIS: {msg}. A label about a signal that was not tested is "
+                                    f"misleading: conclude {' or '.join(NOT_ANALYSED_ACTIONS)} and say that this "
+                                    "analysis was not done")
             if action in ACTIONS and action not in GATE_ALLOWED[self.gate]:
                 problems.append(f"GATE_FORBIDS: gate is {self.gate}; allowed actions: "
                                 f"{sorted(GATE_ALLOWED[self.gate])}")
@@ -1000,6 +1086,8 @@ class AnalysisSession:
                                     f"{sorted(CANDIDATE_SOURCES[action])}")
                 if "run_backtest" not in used:
                     problems.append(f"CANDIDATE_WITHOUT_BACKTEST: {action} needs committed run_backtest evidence")
+                for why in self.candidate_edge_problems():
+                    problems.append(f"CANDIDATE_WITHOUT_EDGE: {why}; conclude WATCH, INVESTIGATE or REJECT_SIGNAL")
                 for f in self.contradictions()["blocking"].get(action, []):
                     problems.append(f"CONTRADICTION: {f['rule']}: {f['detail']}")
         accepted = not problems
@@ -1095,7 +1183,46 @@ class AnalysisSession:
                                         "value": e["value"], "meaning": e["meaning"]}
                                        for e in self.evidence.values()],
                 "risk_gate": self.gate_report, "human_review": self.review_result,
+                "harness_context": self.decision_context(),
                 "skipped_states": self.skipped, "disclaimer": DISCLAIMER}
+
+    def decision_context(self) -> dict:
+        """What a reader needs to judge the label, read by the HARNESS from the tool outputs (not written by the
+        model): the backtest rule with the strategy against buy-and-hold of the stock(s) and of XU100, the event
+        success rate against the unconditional base rate (with its definition and a binomial test), and the
+        analyses the question asked for that were not run. A label without the buy-and-hold comparison, or a
+        success rate without a base rate, cannot be judged by the reader."""
+        out = {}
+        bt = [c for c in self.calls.values() if c["tool"] == "run_backtest" and c["status"] == "ok"]
+        if bt:
+            o = bt[-1]["output"]
+            s = (o.get("scenarios") or {}).get("base") or {}
+            bm = o.get("benchmarks") or {}
+            out["backtest"] = {"rule": o.get("execution"), "hold_days": o.get("hold_days"),
+                               "n_trades": o.get("n_trades"), "win_rate": s.get("win_rate"),
+                               "cumulative_return": s.get("cumulative_return"),
+                               "stocks_buy_and_hold": (bm.get("tickers_equal_weight_daily_rebalanced") or {})
+                               .get("cumulative_return"),
+                               "xu100_buy_and_hold": (bm.get("XU100_buy_and_hold") or {}).get("cumulative_return"),
+                               "difference_vs_xu100": o.get("benchmark_difference_vs_xu100_base_cost"),
+                               "position": o.get("position"), "position_note": o.get("position_note")}
+        rev = [c for c in self.calls.values() if c["tool"] == "detect_reversal_events" and c["status"] == "ok"]
+        if rev:
+            o = rev[-1]["output"]
+            a = (o.get("conditions") or {}).get("ALL") or {}
+            out["events"] = {"event": o.get("event"), "success_rule": o.get("success_rule"),
+                             "n_episodes": o.get("n_episodes"), "n_complete": a.get("n_complete"),
+                             "success_5d": a.get("success_5d"), "success_rate_5d": a.get("success_rate_5d"),
+                             "base_rate_5d": a.get("base_rate_5d"), "binom_p_value_5d": a.get("binom_p_value_5d"),
+                             "episodes": o.get("episodes"), "candidates": o.get("candidates"),
+                             "definition": o.get("definition")}
+        edge = self.candidate_edge_problems()
+        if edge:
+            out["no_candidate_because"] = edge
+        unmet = self.unmet_capabilities()
+        if unmet:
+            out["not_analysed"] = unmet
+        return out
 
     def metrics(self) -> dict:
         """Harness-engineering metrics of doc section 30 for this session."""

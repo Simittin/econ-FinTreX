@@ -3,11 +3,35 @@ __pycache__/
 *.pyc
 .pytest_cache/
 
-# secrets (API keys) - never commit
+# secrets (API keys, cloud keys) - never commit
 .env
+.env.*
+*.pem
+*.key
 
 # harness decision log (SQLite, local runs)
 runs/
+*.db
 
 # built by scripts/build_submission.py (adapter 160 MB, data 65 MB: too large for git)
 submission/
+
+# model weights and training outputs (GGUF, LoRA adapters, checkpoints): far too large for git
+*.gguf
+*.safetensors
+training/Modelfile
+out/
+ckpt/
+checkpoint-*/
+
+# archives and logs
+*.zip
+*.log
+
+# editors, assistants and operating systems
+.vscode/
+.idea/
+.claude/
+.DS_Store
+Thumbs.db
+desktop.ini

@@ -38,5 +38,6 @@ NON_STANDARD_COMPANY_TYPES = {
 }
 
 TRADING_DAYS_PER_YEAR = 252
-FORWARD_HORIZONS = (1, 3, 5, 10)
+FORWARD_HORIZONS = (1, 3, 5, 10, 20)
 MIN_EVENTS_WARNING = 10         # fewer events than this -> small-sample warning
+CANDIDATE_MAX_P_VALUE = 0.05    # a *_CANDIDATE label needs an event edge over the base rate at this significance

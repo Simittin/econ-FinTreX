@@ -33,9 +33,12 @@ def tech_bt(win=0.6, avg=0.01, n=20):
                                                                                        "avg_trade_net_return": avg}}}
 
 
-def events(rate=0.6, n=12, strength=0.01):
+def events(rate=0.6, n=12, strength=0.01, base=0.5, p=0.01):
+    # base rate and binomial test as the tool reports them (2026-12-02); significant by default, so that the tests
+    # here exercise the other candidate rules (test_feedback covers the edge rule)
     return {"event": "BB_LOWER_TOUCH", "conditions": {"ALL": {"n_complete": n, "success_rate_5d": rate,
-                                                              "mean_strength_5d": strength}}}
+                                                              "mean_strength_5d": strength, "base_rate_5d": base,
+                                                              "binom_p_value_5d": p}}}
 
 
 def fund(label="IMPROVING", mean=0.01):

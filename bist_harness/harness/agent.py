@@ -189,6 +189,19 @@ def offered_functions(s: AnalysisSession) -> list[dict]:
         for f in out:
             if f["function"]["name"] in tools.HARNESS_FILLED:     # the harness fills its arguments
                 f["function"]["parameters"] = {"type": "object", "properties": {}, "required": []}
+        named = s.question_events()
+        for f in out if named else []:
+            # the question names its event: only that event can be analysed, in the event analysis and in a
+            # technical-event backtest alike (session._event_off_question). Observed: with only the analysis
+            # narrowed, the backtest was asked 8 times for another event and the session was aborted.
+            props = f["function"]["parameters"]["properties"]
+            slots = [props.get("event")] if f["function"]["name"] == "detect_reversal_events" else []
+            if f["function"]["name"] == "run_backtest" and isinstance(props.get("strategy"), dict):
+                slots += [alt["properties"].get("event") for alt in props["strategy"].get("anyOf", [])
+                          if alt.get("properties", {}).get("type", {}).get("const") == "technical_event"]
+            for ev in slots:
+                if ev and "enum" in ev:
+                    ev["enum"] = [e for e in ev["enum"] if e in named] or ev["enum"]
     if enforce and s.tool_dates:
         # the date range of a call comes from the question: its dates are the only values (or none: the
         # harness then uses the question's period)

@@ -112,6 +112,9 @@ def collect(obj, numbers: list[float], dates: set[str], texts: list[str]) -> Non
         for y, q in _PERIOD.findall(obj):                                  # '2026/Q2' supports '2026', '2'
             numbers.extend([float(y), float(q)])
         numbers.extend(v for tok in _tokens(obj) for v in _readings(tok))
+        # a threshold inside an identifier ('RSI_BELOW_30') is an input of the call: 'RSI 30'un altında' quotes
+        # it. Observed: refused 3 times as an unsupported number, the explanation was forced.
+        numbers.extend(float(n) for n in re.findall(r"(?<=_)\d+(?:\.\d+)?\b", obj))
     elif isinstance(obj, dict):
         for k, v in obj.items():
             collect(str(k), numbers, dates, texts)
@@ -283,6 +286,40 @@ def check_citations(text: str, evidence: dict, question: str, supported_somewher
                 "this sentence, which cites no evidence"
             problems.append(f"CITATION_MISMATCH: {tok} is not a value of {where}; cite the evidence the number "
                             f"comes from in the same sentence: '{sent.strip()[:80]}'")
+    return problems
+
+
+_COUNT_LEAF = re.compile(r"(^|\.)(n_complete|n_events|n_episodes|n_event_days|n_condition|n_trades|n_signals)$")
+_OUTCOME_WORDS = re.compile(r"beklenen yönde hareket e(den|tmeyen)|başarılı|başarısız|başarı sayısı|"
+                            r"yükselen olay|gerileyen olay|düşen olay|moved in the expected direction|"
+                            r"successful|failed", re.IGNORECASE)
+
+
+_BASE_RATE_LEAF = re.compile(r"(^|\.)base_rate(_\d+d)?$")
+_COST_WORDS = re.compile(r"maliyet|\bcost", re.IGNORECASE)
+
+
+def check_labels(text: str, evidence: dict) -> list[str]:
+    """A sentence must describe its cited value as what the value IS. Observed: the event count of a condition
+    subset (n_complete) was written as its number of successes, so the subset looked larger than the whole set
+    it belongs to; and a base rate was written as a cost. Checked on sentences citing one item: a count of
+    events may not be called a count of successes or failures, and a base rate may not be called a cost."""
+    problems = []
+    for sent in _SENTENCE_END.split(text):
+        cited = [c for c in dict.fromkeys(re.findall(r"\bE\d+\b", sent)) if c in evidence]
+        if len(cited) != 1:
+            continue
+        path = evidence[cited[0]]["path"]
+        if _COUNT_LEAF.search(path) and _OUTCOME_WORDS.search(sent):
+            group = path.rsplit(".", 1)[0] if "." in path else path
+            problems.append(f"LABEL_MISMATCH: {cited[0]} is {path}, the NUMBER OF EVENTS of that group, not a "
+                            f"count of successes or failures; write it as the event count, and for successes "
+                            f"commit {group}.success_5d: '{sent.strip()[:80]}'")
+        elif _BASE_RATE_LEAF.search(path) and _COST_WORDS.search(sent):
+            # observed: 'Tüm olaylarda 1 günde baz maliyet: %52,61 (E8)' for the 1-day base RATE
+            problems.append(f"LABEL_MISMATCH: {cited[0]} is {path}, the unconditional BASE RATE (share of all "
+                            f"days followed by a move in the event's direction), not a cost; write it as 'temel "
+                            f"oran': '{sent.strip()[:80]}'")
     return problems
 
 

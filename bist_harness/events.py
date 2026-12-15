@@ -38,7 +38,41 @@ EVENT_FAMILIES = {
     "ICHI_RETURN_INTO_CLOUD": 0,
     "SR_SUPPORT_TOUCH": 1,
     "SR_RESISTANCE_TOUCH": -1,
+    # negative (bearish) divergence: price makes an equal or higher high while RSI makes a lower high;
+    # positive (bullish): price an equal or lower low while RSI a higher low (divergence_candidates)
+    "RSI_BEARISH_DIVERGENCE": -1,
+    "RSI_BULLISH_DIVERGENCE": 1,
 }
+DIVERGENCE_FAMILIES = {"RSI_BEARISH_DIVERGENCE": "HIGH", "RSI_BULLISH_DIVERGENCE": "LOW"}
+
+# How questions name each event family (Turkish and English, case-insensitive regular expressions). One table for
+# every family: the harness reads from it which events a question asks about (session.question_events), so that
+# the analysis is the analysis of the event the question names. A term may name several families (an indicator
+# without a direction names all of its families).
+_DIV = r"\w*\s+(rsi\s+)?(uyumsuzlu|divergen)"
+EVENT_TERMS = {
+    "BB_LOWER_TOUCH": r"alt bollinger|lower bollinger|bollinger alt",
+    "BB_UPPER_TOUCH": r"üst bollinger|upper bollinger|bollinger üst",
+    "BB_MID_TEST_FROM_ABOVE": r"orta bollinger|middle bollinger|bollinger orta|bollinger mid",
+    "BB_MID_TEST_FROM_BELOW": r"orta bollinger|middle bollinger|bollinger orta|bollinger mid",
+    "RSI_TROUGH": r"rsi\s*(\(\d+\))?\s*(dib|dip)|rsi trough|aşırı satım\w*\s+(bölgesinden\s+)?dön|oversold\w*\s+rev",
+    "RSI_PEAK": r"rsi\s*(\(\d+\))?\s*tepe|rsi peak|aşırı alım\w*\s+(bölgesinde\s+)?(tepe|dön)|overbought\w*\s+rev",
+    "SUPERTREND_FLIP_UP": r"supertrend\w*\s+(yukarı|yükseliş\w*\s+dön|up|bullish\s+flip)",
+    "SUPERTREND_FLIP_DOWN": r"supertrend\w*\s+(aşağı|düşüş\w*\s+dön|down|bearish\s+flip)",
+    "KAMA_CROSS_UP": r"kama", "KAMA_CROSS_DOWN": r"kama", "KAMA_SLOPE_TURN_UP": r"kama",
+    "KAMA_SLOPE_TURN_DOWN": r"kama",
+    "ICHI_BREAKOUT_UP": r"bulut\w*\s+(yukarı|üstüne)\s+kır|cloud breakout",
+    "ICHI_BREAKDOWN": r"bulut\w*\s+(aşağı|altına)\s+kır|cloud breakdown",
+    "ICHI_REJECTION_FROM_BELOW": r"bulut\w*\s+.*(red|reddedil)|cloud rejection",
+    "ICHI_REJECTION_FROM_ABOVE": r"bulut\w*\s+.*(red|reddedil)|cloud rejection",
+    "ICHI_RETURN_INTO_CLOUD": r"bulut\w*\s+(içine|girdi|dön)|into the cloud",
+    "SR_SUPPORT_TOUCH": r"destek seviye|desteğe|destek bölge|support level|support zone|touch\w* support",
+    "SR_RESISTANCE_TOUCH": r"direnç seviye|dirence|direnç bölge|resistance level|resistance zone|touch\w* resistance",
+    "RSI_BEARISH_DIVERGENCE": r"(negatif|negative|bearish|ayı)" + _DIV,
+    "RSI_BULLISH_DIVERGENCE": r"(pozitif|positive|bullish|boğa)" + _DIV,
+}
+# a divergence named without a direction names both
+UNDIRECTED_TERMS = {r"uyumsuzlu|divergen": set(DIVERGENCE_FAMILIES)}
 
 DEFAULT_EVENT_CONFIG = {
     "rsi_pivot_k": 3,            # bars on each side of an RSI pivot
@@ -49,6 +83,11 @@ DEFAULT_EVENT_CONFIG = {
     "kama_flat_band": 0.005,     # context: |KAMA 5d slope| below this -> FLAT
     "episode_gap": 5,            # a touch starts a new episode if none in previous N bars
     "success_horizon": 5,
+    # RSI divergence: price and RSI pivots with the same window, consecutive price pivots compared
+    "div_pivot_k": 5,            # bars on each side of a price pivot and of the RSI pivot matched to it
+    "div_price_tol": 0.02,       # 'equal or higher high': second high >= first high * (1 - tol) (lows mirrored)
+    "div_rsi_min_diff": 3.0,     # 'lower RSI high': second RSI peak <= first - this many points (lows mirrored)
+    "div_max_gap": 60,           # the two pivots at most this many trading days apart
 }
 
 
@@ -109,6 +148,38 @@ def _rsi_pivots(rsi: pd.Series, k: int):
     return trough, peak, pivot_val
 
 
+def divergence_candidates(ctx: pd.DataFrame, cfg: dict, kind: str) -> pd.DataFrame:
+    """RSI divergence candidates, one row per pair of consecutive price pivots (kind 'HIGH' bearish, 'LOW'
+    bullish). A price pivot at bar p (high[p] the max of high[p-k .. p+k]) is known only at p+k, so the signal is
+    dated on the CONFIRMATION bar of the second pivot (no look-ahead). The RSI value of a pivot is the RSI
+    extreme within the same window around it (RSI pivot with the same window as price).
+    Bearish: high2 >= high1 * (1 - tol) and rsi2 <= rsi1 - min_diff. Bullish: low2 <= low1 * (1 + tol) and
+    rsi2 >= rsi1 + min_diff."""
+    k, tol, dmin, gap = cfg["div_pivot_k"], cfg["div_price_tol"], cfg["div_rsi_min_diff"], cfg["div_max_gap"]
+    win = 2 * k + 1
+    price = ctx["high"] if kind == "HIGH" else ctx["low"]
+    roll = price.rolling(win, center=True, min_periods=win)
+    is_pivot = price == (roll.max() if kind == "HIGH" else roll.min())
+    rsi_ext = ctx["rsi"].rolling(win, center=True, min_periods=win)
+    rsi_ext = rsi_ext.max() if kind == "HIGH" else rsi_ext.min()
+    idx = list(np.flatnonzero(is_pivot.fillna(False).to_numpy()))
+    rows = []
+    for a, b in zip(idx, idx[1:]):
+        if b - a > gap or b + k >= len(ctx):
+            continue
+        p1, p2, r1, r2 = price.iloc[a], price.iloc[b], rsi_ext.iloc[a], rsi_ext.iloc[b]
+        if kind == "HIGH":
+            hit = p2 >= p1 * (1 - tol) and r2 <= r1 - dmin
+        else:
+            hit = p2 <= p1 * (1 + tol) and r2 >= r1 + dmin
+        if hit:
+            rows.append({"pivot1_date": ctx.index[a], "pivot1_price": p1, "pivot1_rsi": r1,
+                         "pivot2_date": ctx.index[b], "pivot2_price": p2, "pivot2_rsi": r2,
+                         "signal_date": ctx.index[b + k]})
+    return pd.DataFrame(rows, columns=["pivot1_date", "pivot1_price", "pivot1_rsi", "pivot2_date", "pivot2_price",
+                                       "pivot2_rsi", "signal_date"])
+
+
 def raw_event_flags(ctx: pd.DataFrame, cfg: dict) -> dict[str, pd.Series]:
     c, h, lo = ctx["close"], ctx["high"], ctx["low"]
     pc = c.shift(1)
@@ -135,6 +206,9 @@ def raw_event_flags(ctx: pd.DataFrame, cfg: dict) -> dict[str, pd.Series]:
     flags["RSI_TROUGH"] = trough & (pivot_val < cfg["rsi_trough_max"])
     flags["RSI_PEAK"] = peak & (pivot_val > cfg["rsi_peak_min"])
     flags["SR_SUPPORT_TOUCH"], flags["SR_RESISTANCE_TOUCH"] = sr_touch_flags(ctx, cfg.get("sr"))
+    for name, kind in DIVERGENCE_FAMILIES.items():
+        cand = divergence_candidates(ctx, cfg, kind)
+        flags[name] = pd.Series(ctx.index.isin(cand["signal_date"]), index=ctx.index)
     return {k: v.fillna(False).astype(bool) for k, v in flags.items()}
 
 
@@ -187,9 +261,33 @@ def detect_events(ind: pd.DataFrame, market: pd.DataFrame | None = None, event_c
     return ev
 
 
+def base_rates(close: pd.Series, direction: int, start, end, horizons=config.FORWARD_HORIZONS) -> dict:
+    """Unconditional rate per horizon: the share of ALL trading days in [start, end] after which the price moved in
+    the event's direction h days later (forward windows close at `end`, like the events). A success rate means
+    something only against this rate: in a rising market most days are followed by a rise."""
+    d = direction or 1
+    end = pd.Timestamp(end)
+    c = close.loc[:end]
+    out = {}
+    for h in horizons:
+        f = (c.shift(-h) / c - 1).loc[pd.Timestamp(start):end].dropna()
+        out[h] = round(float((d * f > 0).mean()), 4) if len(f) else None
+    return out
+
+
+def _binom_p(k: int, n: int, p: float | None) -> float | None:
+    """Two-sided exact binomial test of k successes in n against the base rate p."""
+    if not n or p is None or not 0 < p < 1:
+        return None
+    from scipy.stats import binomtest
+    return round(float(binomtest(k, n, p).pvalue), 4)
+
+
 def summarize_events(ev: pd.DataFrame, horizons=config.FORWARD_HORIZONS, success_horizon: int = 5,
-                     min_events: int = config.MIN_EVENTS_WARNING) -> dict:
-    """Counts, success/failure and forward-return statistics for one event subset."""
+                     min_events: int = config.MIN_EVENTS_WARNING, base: dict | None = None) -> dict:
+    """Counts, success/failure and forward-return statistics for one event subset. Success at horizon h = the
+    close h trading days after the event moved in the expected direction against the event-day close; with
+    `base` (base_rates) each horizon also gets the unconditional rate, the edge over it and a binomial p-value."""
     n = int(len(ev))
     col = f"fwd_ret_{success_horizon}d"
     complete = ev[ev[col].notna()] if n else ev
@@ -209,13 +307,25 @@ def summarize_events(ev: pd.DataFrame, horizons=config.FORWARD_HORIZONS, success
     for h in horizons:
         r = ev[f"fwd_ret_{h}d"].dropna() if n else pd.Series(dtype=float)
         s = ev[f"strength_{h}d"].dropna() if n else pd.Series(dtype=float)
+        k = int((s > 0).sum())
+        rate = round(k / len(s), 4) if len(s) else None
+        b = (base or {}).get(h)
         out["horizons"][f"{h}d"] = {
             "n": int(len(r)),
+            "n_success": k,
+            "success_rate": rate,
+            "base_rate": b,
+            "edge_vs_base": round(rate - b, 4) if rate is not None and b is not None else None,
+            "binom_p_value": _binom_p(k, len(s), b),
             "mean_return": round(float(r.mean()), 5) if len(r) else None,
             "median_return": round(float(r.median()), 5) if len(r) else None,
             "mean_reversal_strength": round(float(s.mean()), 5) if len(s) else None,
             "median_reversal_strength": round(float(s.median()), 5) if len(s) else None,
         }
+    sh = out["horizons"].get(f"{success_horizon}d", {})
+    out[f"base_rate_{success_horizon}d"] = sh.get("base_rate")
+    out[f"edge_vs_base_{success_horizon}d"] = sh.get("edge_vs_base")
+    out[f"binom_p_value_{success_horizon}d"] = sh.get("binom_p_value")
     if len(complete) < min_events:
         out["warnings"].append(f"SMALL_SAMPLE: only {len(complete)} complete events (< {min_events})")
     if out["n_incomplete"]:
@@ -237,10 +347,16 @@ DEFAULT_CONDITIONS = {
     "XU100_DOWN": "market_trend == 'XU100_DOWN'",
     "HIGH_VOL": "vol_regime == 'HIGH_VOL'",
     "LOW_VOL": "vol_regime == 'LOW_VOL'",
+    # the textbook RSI(14) thresholds: oversold at or below 30, overbought at or above 70 (on the event day)
+    "RSI_BELOW_30": "rsi <= 30",
+    "RSI_ABOVE_70": "rsi >= 70",
 }
 
 
 BASIC_CONDITIONS = [k for k in DEFAULT_CONDITIONS if "&" not in k and k != "ALL"]
+# Conditions that exclude each other (observed: 'RSI_BELOW_30 & RSI_ABOVE_70', an empty set by definition).
+EXCLUSIVE_CONDITIONS = [{"RSI_BELOW_30", "RSI_ABOVE_70"}, {"RSI_LOCAL_LOW", "RSI_ABOVE_70"},
+                        {"XU100_UP", "XU100_DOWN"}, {"HIGH_VOL", "LOW_VOL"}]
 
 
 def condition_query(cond: str | None) -> str | None:
@@ -255,14 +371,46 @@ def condition_query(cond: str | None) -> str | None:
     bad = [p for p in parts if p not in BASIC_CONDITIONS]
     if bad:
         raise ValueError(f"unknown condition {bad}. Allowed: {BASIC_CONDITIONS} (combine with '&')")
+    for group in EXCLUSIVE_CONDITIONS:
+        both = [p for p in parts if p in group]
+        if len(both) > 1:
+            raise ValueError(f"conditions {both} cannot hold on the same day; use one of them")
     return " and ".join(DEFAULT_CONDITIONS[p] for p in parts)
 
 
-def compare_conditions(ev: pd.DataFrame, conditions: dict | None = None, **kw) -> dict:
-    """Summaries of the same event family under single and combined conditions."""
+def condition_membership(episodes: pd.DataFrame, days: pd.DataFrame, conditions: dict | None) -> dict:
+    """{condition: [bool per episode]} for the requested conditions other than ALL: an episode belongs to a
+    condition when it holds on any of its event days (the rule of compare_conditions)."""
     out = {}
+    if not len(days):
+        return out
+    episode_id = days["new_episode"].cumsum()
+    ep_ids = episode_id.loc[episodes.index]
+    for name, q in (conditions or {}).items():
+        if q is None:
+            continue
+        ids = set(episode_id[days.eval(q).fillna(False).astype(bool)])
+        out[name] = ep_ids.isin(ids).tolist()
+    return out
+
+
+def compare_conditions(ev: pd.DataFrame, conditions: dict | None = None, days: pd.DataFrame | None = None,
+                       **kw) -> dict:
+    """Summaries of the same event family under single and combined conditions, all counted in episodes.
+    With `days` (every event day, `new_episode` marking episode starts) an episode belongs to a condition when the
+    condition holds on ANY of its event days, and its statistics start from the episode's first day like ALL.
+    Observed: a condition read only on the first day of an episode missed episodes in which the condition was
+    met on a later event day of the same episode. Every subset is a subset of ALL (never larger)."""
+    out = {}
+    episode_id = days["new_episode"].cumsum() if days is not None and len(days) else None
     for name, q in (conditions or DEFAULT_CONDITIONS).items():
-        sub = ev if q is None else ev.query(q)
+        if q is None:
+            sub = ev
+        elif episode_id is not None:
+            ids = set(episode_id[days.eval(q).fillna(False).astype(bool)])
+            sub = ev[episode_id.loc[ev.index].isin(ids).values]
+        else:
+            sub = ev.query(q)
         out[name] = summarize_events(sub, **kw)
     return out
 
@@ -291,14 +439,66 @@ def reversal_event_report(ticker: str, family: str, start=None, end=None, condit
     ev = detect_reversal_events(ticker, families=[family], start=start, end=end, event_config=event_config)
     meta = ev.attrs.get("meta", {})
     episodes = ev[ev["new_episode"]] if len(ev) else ev
+    s, e = meta.get("period_start") or config.ANALYSIS_START, meta.get("period_end") or config.AS_OF
+    base = base_rates(get_stock_history(ticker, warmup=True)["close"], EVENT_FAMILIES[family], s, e)
+    sh = cfg["success_horizon"]
+    table = pd.DataFrame()
+    if len(episodes):
+        table = episodes[["close", "rsi"] + [f"fwd_ret_{h}d" for h in (5, 10, 20) if f"fwd_ret_{h}d" in episodes]]
+        ep = ev["new_episode"].cumsum()
+        rsi_range = ev["rsi"].groupby(ep).agg(["min", "max"])
+        table = table.assign(rsi_min_in_episode=rsi_range["min"].loc[ep.loc[episodes.index]].values,
+                             rsi_max_in_episode=rsi_range["max"].loc[ep.loc[episodes.index]].values,
+                             success_5d=episodes["success"])
+        # which requested condition each episode belongs to (same membership rule as compare_conditions); only for
+        # conditions the call asked for, not the default set of every standard condition
+        asked = conditions if conditions is not None and conditions is not DEFAULT_CONDITIONS else {}
+        for name, members in condition_membership(episodes, ev, asked).items():
+            table[name] = members
+        table = table.reset_index()
+        table["date"] = table["date"].dt.strftime("%Y-%m-%d")
     return {
         "ticker": meta.get("ticker", ticker.upper()), "event": family,
-        "period": [meta.get("period_start"), meta.get("period_end")],
+        "period": [s, e],
         "n_event_days": int(len(ev)),
         "n_episodes": int(len(episodes)),
         "counting_rule": f"statistics use episodes: an event day starts a new episode if no same event "
-                         f"occurred in the previous {cfg['episode_gap']} trading days",
-        "success_rule": f"success = price moved in the expected direction after {cfg['success_horizon']} trading days",
-        "conditions": compare_conditions(episodes, conditions) if len(episodes) else {},
+                         f"occurred in the previous {cfg['episode_gap']} trading days; an episode is in a condition "
+                         f"subset when the condition holds on any of its event days; every subset is counted in "
+                         f"episodes, so it never exceeds ALL",
+        "success_rule": f"success at h days = the close h trading days after the event day moved in the expected "
+                        f"direction against the event-day close (headline: h = {sh}); base_rate = the same share "
+                        f"over all trading days of the period; binom_p_value = exact two-sided binomial test of "
+                        f"the success count against base_rate",
+        "conditions": compare_conditions(episodes, conditions, days=ev, base=base) if len(episodes) else {},
         "episode_dates": [d.strftime("%Y-%m-%d") for d in episodes.index],
+        "episodes": table,
+        **(_divergence_detail(ticker, family, s, e, cfg) if family in DIVERGENCE_FAMILIES else {}),
     }
+
+
+def _divergence_detail(ticker: str, family: str, start, end, cfg: dict) -> dict:
+    """The pivot pairs behind each divergence signal of [start, end] and its 20-day forward return (window closed
+    at `end`), with the definition used."""
+    df = get_stock_history(ticker, warmup=True)
+    ctx = add_context(calculate_indicators(df), get_index_history(warmup=True), cfg)
+    cand = divergence_candidates(ctx, cfg, DIVERGENCE_FAMILIES[family])
+    cand = cand[(cand["signal_date"] >= pd.Timestamp(start)) & (cand["signal_date"] <= pd.Timestamp(end))].copy()
+    close = ctx["close"].loc[:pd.Timestamp(end)]
+    fwd = close.shift(-20) / close - 1
+    cand["fwd_ret_20d"] = cand["signal_date"].map(fwd)
+    for c in ("pivot1_date", "pivot2_date", "signal_date"):
+        cand[c] = cand[c].dt.strftime("%Y-%m-%d")
+    k = cfg["div_pivot_k"]
+    side = "high" if DIVERGENCE_FAMILIES[family] == "HIGH" else "low"
+    return {"definition": {
+        "pivot_window": f"a price pivot {side} is the extreme of {2 * k + 1} bars ({k} on each side); the RSI(14) "
+                        f"value of a pivot is the RSI extreme in the same window",
+        "comparison": "two consecutive price pivots at most "
+                      f"{cfg['div_max_gap']} trading days apart",
+        "price_rule": (f"second high >= first high x (1 - {cfg['div_price_tol']})" if side == "high"
+                       else f"second low <= first low x (1 + {cfg['div_price_tol']})"),
+        "rsi_rule": (f"second RSI peak <= first RSI peak - {cfg['div_rsi_min_diff']} points" if side == "high"
+                     else f"second RSI trough >= first RSI trough + {cfg['div_rsi_min_diff']} points"),
+        "signal_day": f"the confirmation day of the second pivot (pivot + {k} trading days): no look-ahead"},
+        "candidates": cand.round(4)}

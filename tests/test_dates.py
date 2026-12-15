@@ -161,6 +161,28 @@ def test_no_date_and_an_unanswerable_date_need_no_declaration(tmp_path):
     assert r["ok"] and s.blocked and "question_dates" not in fn["parameters"]["properties"]
 
 
+def test_a_year_period_reaches_the_tools(tmp_path):
+    """Observed (2026-12-01): '2025 yılında euro/TL ne kadar değişti...?' A year is no date the harness reads, so the
+    model wrote it as the period (start/end) and called get_macro_context with the end only. The missing start was
+    filled only from the question's dates, so the tool used its own default 2024-01-01: euro/TL +54.9% (2024 and
+    2025 together) instead of +37.3%, under a period shown as 2025."""
+    q = "2025 yılında euro/TL ne kadar değişti ve TUPRS'un haftalık getirileri euro/TL'deki değişimle ilişkili mi?"
+    s, _, r = _start(tmp_path, q, tickers=["TUPRS"], start="2025-01-01", end="2025-12-31")
+    assert r["ok"] and s.question_start is None and s.period == {"start": "2025-01-01", "end": "2025-12-31"}
+    s.state = "LOAD_MACRO_CONTEXT"
+    t = s.call_tool("get_macro_context", {"ticker": "TUPRS", "fx": "eurtry"})
+    call = s.calls[t["call_id"]]
+    assert t["code"] == "OK" and (call["args"]["start"], call["args"]["end"]) == ("2025-01-01", "2025-12-31")
+    assert abs(call["output"]["series"]["eurtry"]["change_pct"] - 0.37339) < 1e-4
+    # with no start in the question or the selection the period starts at the data start, the tools' own default:
+    # nothing changes for those questions
+    s, _, r = _start(tmp_path, "THYAO son 20 günde geride mi?", tickers=["THYAO"])
+    assert r["ok"] and s.period["start"] == config.ANALYSIS_START
+    s.state = "RUN_PATTERN_AND_REVERSAL_ANALYSIS"
+    t = s.call_tool("detect_reversal_events", {"ticker": "THYAO"})
+    assert t["code"] == "OK" and s.calls[t["call_id"]]["args"]["start"] == config.ANALYSIS_START
+
+
 def test_a_period_before_the_data_is_unsafe_and_one_starting_before_it_is_cut(tmp_path):
     """Bars before ANALYSIS_START are indicator warm-up only. Observed: '31.12.2023 itibarıyla' was refused as
     'start 2024-01-01 is after end 2023-12-31' (no safe exit: the model repeated the call), and a '2023 yılında'

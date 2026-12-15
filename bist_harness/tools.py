@@ -152,8 +152,11 @@ def _compact_conditions(cond: dict) -> dict:
     out = {}
     for name, s in cond.items():
         out[name] = {k: s.get(k) for k in ("n_events", "n_complete", "n_incomplete", "success_5d", "failure_5d",
-                                           "success_rate_5d")}
+                                           "success_rate_5d", "base_rate_5d", "edge_vs_base_5d",
+                                           "binom_p_value_5d")}
         out[name]["mean_strength_5d"] = s["horizons"].get("5d", {}).get("mean_reversal_strength")
+        out[name]["success_rate_10d"] = s["horizons"].get("10d", {}).get("success_rate")
+        out[name]["success_rate_20d"] = s["horizons"].get("20d", {}).get("success_rate")
         if name == "ALL":
             out[name]["horizons"] = s["horizons"]
             out[name]["incomplete_dates"] = s["incomplete_dates"]
@@ -164,8 +167,10 @@ def _compact_conditions(cond: dict) -> dict:
 
 def detect_reversal_events(ticker: str, event: str = "BB_LOWER_TOUCH", start: str | None = None,
                            end: str | None = None, conditions: list[str] | None = None) -> dict:
-    """Count a technical event family, its 5-day success/failure and 1/3/5/10-day reversal strength,
-    for all episodes and under single/combined conditions (RSI low, high volume, Supertrend, Ichimoku, regime)."""
+    """Count a technical event family (episodes and event days, with the list of episodes and their 5/10/20-day
+    forward returns), its success/failure (5-day close vs event-day close) against the unconditional base rate
+    with a binomial test, and the 1/3/5/10/20-day reversal strength, for all episodes and under single/combined
+    conditions (RSI local low, RSI <= 30 / >= 70, high volume, Supertrend, Ichimoku, market regime)."""
     from .events import DEFAULT_CONDITIONS, EVENT_FAMILIES, condition_query, reversal_event_report
 
     def body(w):
@@ -399,6 +404,15 @@ def run_backtest(strategy: dict, start: str | None = None, end: str | None = Non
             return compare_variants(strategy["base"], s, e)
         res = backtest_strategy(strategy, s, e, int(walk_forward_folds or 0))
         trades = res.pop("trades")
+        res["position"] = "LONG"          # spot equities, no short selling: every strategy buys at the signal
+        if strategy.get("type") == "technical_event":
+            from .events import EVENT_FAMILIES
+            if EVENT_FAMILIES.get(strategy.get("event")) == -1:
+                # a downward event bought: winning trades are the ones where the signal FAILED (price rose)
+                res["position_note"] = ("long-only backtest of a DOWNWARD event: the win rate is the share of "
+                                        "signals after which the price ROSE, i.e. the signal failed; a low win "
+                                        "rate and a negative return support the downward signal")
+                w.append("LONG_ONLY_ON_DOWNWARD_EVENT: " + res["position_note"])
         done = trades[trades["complete"]] if len(trades) else trades
         res["trades_sample"] = (done[["ticker", "signal_date", "entry_date", "exit_date", "gross_return"]].tail(10)
                                 if len(done) else [])
@@ -444,8 +458,9 @@ def build_evidence_bundle(analysis_id: str) -> dict:
 # ----------------------------------------------------------------------------- tool descriptions
 def condition_names() -> list[str]:
     """Every condition a tool accepts: a basic condition name or two joined with ' & '."""
-    from .events import BASIC_CONDITIONS
-    return BASIC_CONDITIONS + [f"{a} & {b}" for i, a in enumerate(BASIC_CONDITIONS) for b in BASIC_CONDITIONS[i + 1:]]
+    from .events import BASIC_CONDITIONS, EXCLUSIVE_CONDITIONS
+    return BASIC_CONDITIONS + [f"{a} & {b}" for i, a in enumerate(BASIC_CONDITIONS) for b in BASIC_CONDITIONS[i + 1:]
+                               if not any({a, b} <= g for g in EXCLUSIVE_CONDITIONS)]
 
 
 def metric_names(tickers=None) -> list[str]:
@@ -604,7 +619,15 @@ RESULT_FIELDS = {
     # combined conditions, events whose forward window is not complete yet
     "detect_reversal_events": [r"^n_episodes$", r"^n_event_days$", r"^conditions\.ALL\.(success_rate_5d|success_5d|"
                                r"failure_5d|n_complete|n_incomplete|mean_strength_5d)$", r"^expected_direction$",
-                               r"^conditions\.[^.]+\.(success_rate_5d|n_complete)$",
+                               # a subset is reported with its count AND its successes (observed: only the count
+                               # was offered and the model wrote it as the number of successes)
+                               r"^conditions\.[^.]+\.(success_rate_5d|n_complete|success_5d|success_rate_10d|"
+                               r"success_rate_20d)$",
+                               # the base rate is shown by the harness itself (decision_context), correctly
+                               # named; offered to the model it was written as 'baz maliyet' (base cost) 3 times
+                               # in a row. One path per value (horizons.<h>.success_rate duplicated
+                               # success_rate_<h>d: the same number committed twice).
+                               r"^conditions\.ALL\.binom_p_value_5d$",
                                r"^conditions\.ALL\.horizons\.\w+\.mean_reversal_strength$"],
     # in-sample and out-of-sample are two results: as one field, the out-of-sample count and rate were crowded
     # out by the in-sample regime breakdown ('does it persist?' could not be answered)
